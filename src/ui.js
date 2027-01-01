@@ -4,6 +4,7 @@
 // presentation layer over tested logic.
 const Model = require('./model');
 const Spl = require('./spl');
+const Lab = require('./lab');
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -21,13 +22,17 @@ const EXAMPLES = [
   'signature=c2_beacon OR signature=large_outbound_transfer | table time host dest_ip bytes signature',
   'index=auth | top 5 user',
   'index=dlp | eval mb = round(bytes/1048576, 1) | sort -mb | table time host mb dest_ip',
-  'index=network | stats count by action signature | sort -count',
+  'EventCode IN (4624,4625) | stats count(eval(EventCode=4625)) as failures count by user | sort -failures',
+  'index=auth action=failure | bin _time span=1h | stats count by _time signature',
   'alert_id=* | stats values(signature) as detections count by host'
 ];
 const CHEAT = [
-  ['search', 'index=auth action=failure host=FS-* bytes>1000', 'field=value, !=, <,>,<=,>=, wildcards (*), AND / OR / NOT, "quoted phrases", bare terms match the raw event.'],
-  ['stats', 'stats count dc(user) as users sum(bytes) avg(bytes) by index', 'Aggregate. Funcs: count, dc, sum, avg, min, max, values, list, first, last. Group with by.'],
-  ['where', 'where count > 10 AND like(host,"FS-%")', 'Filter on fields/aggregates. Funcs: isnull, isnotnull, like, match, len, round, if, coalesce.'],
+  ['search', 'index=auth action=failure host=FS-* bytes>1000', 'field=value, !=, <,>,<=,>=, wildcards (*), field IN (a,b), AND / OR / NOT, "quoted phrases", bare terms match the raw event.'],
+  ['stats', 'stats count dc(user) as users sum(bytes) avg(bytes) by index', 'Aggregate. Funcs: count, dc, sum, avg, median, stdev, min, max, range, values, list, first, last. count(field) skips empty values; count(eval(x>1)) counts matches.'],
+  ['bin', 'bin _time span=10m | stats count by _time user', 'Round time down into buckets (s, m, h, d) so you can count per interval.'],
+  ['streamstats', 'sort 0 _time | streamstats time_window=10m count as n by src', 'Running totals in row order. Options: window=N, time_window=10m, current=f. Sort oldest first.'],
+  ['eventstats', 'eventstats dc(src) as hosts by dest', 'Like stats, but keeps every event and adds the group total to it.'],
+  ['where', 'where count > 10 AND like(host,"FS-%")', 'Filter on fields/aggregates. Text comparison is case-sensitive. Funcs: isnull, isnotnull, like, match, cidrmatch, in, len, round, if, case, coalesce.'],
   ['eval', 'eval mb = round(bytes/1048576, 1)', 'Compute a new field. Arithmetic + - * /, concat with ., and the where-functions.'],
   ['table / fields', 'table time host user action  ·  fields - _raw', 'Choose columns to show (table) or add/remove them (fields + / -).'],
   ['sort', 'sort 10 -count, host', 'Sort; -field descending, +field ascending, leading number limits rows.'],
@@ -35,7 +40,13 @@ const CHEAT = [
   ['head / tail / rename / dedup', 'dedup user | head 20 | rename host as asset', 'Trim rows, uniq by field(s), rename a field.']
 ];
 
-const STATE = { env: null, seed: 1, view: 'triage', selected: null, filters: { severity: 'all', status: 'open', query: '' }, feedback: null, search: { query: DEFAULT_SPL, result: null, ran: false }, cheat: false };
+const STATE = { env: null, seed: 1, view: 'triage', selected: null, filters: { severity: 'all', status: 'open', query: '' }, feedback: null, search: { query: DEFAULT_SPL, result: null, ran: false }, cheat: false, lab: { id: Lab.SCENARIOS[0].id, seed: 1, data: null, queries: {}, passed: {}, hints: {}, result: null, score: null, solution: false } };
+
+// Progress is a convenience only: storage can be unavailable, so never depend on it.
+const SAVE_KEY = 'blueshift-lab';
+function saveLab() { try { localStorage.setItem(SAVE_KEY, JSON.stringify({ queries: STATE.lab.queries, passed: STATE.lab.passed })); } catch (e) { /* not saved */ } }
+function loadLab() { try { const d = JSON.parse(localStorage.getItem(SAVE_KEY)) || {}; STATE.lab.queries = d.queries || {}; STATE.lab.passed = d.passed || {}; } catch (e) { /* start fresh */ } }
+const fmtTime = t => new Date(t * 1000).toISOString().slice(0, 19).replace('T', ' ');
 
 function newShift(seed) {
   STATE.seed = seed == null ? (Date.now() % 100000) : seed;
@@ -69,7 +80,7 @@ function render() {
       </aside>
       <main class="bs-main">
         <header class="bs-top">
-          <div><div class="bs-eyebrow">Security operations · SIEM</div><h1>${STATE.view === 'search' ? 'Search' : 'Alert triage console'}</h1></div>
+          <div><div class="bs-eyebrow">Security operations · SIEM</div><h1>${{ search: 'Search', lab: 'Detection lab' }[STATE.view] || 'Alert triage console'}</h1></div>
           <div class="bs-top-actions">
             <div class="bs-score" title="Your triage accuracy this shift"><span>Accuracy</span><strong>${s.accuracy == null ? '—' : s.accuracy + '%'}</strong><small>${s.correct}/${s.closed} graded</small></div>
             <button class="bs-btn" id="bsNewShift">↻ New shift</button>
@@ -78,8 +89,9 @@ function render() {
         <nav class="bs-subtabs">
           <button class="bs-subtab${STATE.view === 'triage' ? ' active' : ''}" data-view="triage">◈ Alert triage</button>
           <button class="bs-subtab${STATE.view === 'search' ? ' active' : ''}" data-view="search">⌕ Search · SPL</button>
+          <button class="bs-subtab${STATE.view === 'lab' ? ' active' : ''}" data-view="lab">⚑ Detection lab</button>
         </nav>
-        ${STATE.view === 'search' ? searchBody() : triageBody(s, shown, sel)}
+        ${STATE.view === 'lab' ? labBody() : STATE.view === 'search' ? searchBody() : triageBody(s, shown, sel)}
       </main>
     </div>`;
   wire();
@@ -131,9 +143,75 @@ function resultView(r) {
   if (!r.rows.length) return '<div class="bs-empty">No results. Broaden the search or check field names.</div>';
   const cols = r.columns.filter(c => r.rows.some(row => row[c] !== undefined));
   const head = cols.map(c => `<th>${esc(c)}</th>`).join('');
-  const body = r.rows.slice(0, 200).map(row => `<tr>${cols.map(c => `<td${/^(count|percent|bytes|total|mean)$/.test(c) || typeof row[c] === 'number' ? ' class="num"' : ''}>${esc(row[c] == null ? '' : row[c])}</td>`).join('')}</tr>`).join('');
+  const body = r.rows.slice(0, 200).map(row => `<tr>${cols.map(c => `<td${/^(count|percent|bytes|total|mean)$/.test(c) || typeof row[c] === 'number' ? ' class="num"' : ''}>${esc(row[c] == null ? '' : c === '_time' && typeof row[c] === 'number' ? fmtTime(row[c]) : row[c])}</td>`).join('')}</tr>`).join('');
   return `<div class="bs-result-head"><span class="bs-badge ${r.type === 'events' ? 'ev' : 'tbl'}">${r.type === 'events' ? 'events' : 'statistics'}</span><span>${r.rows.length} result${r.rows.length === 1 ? '' : 's'}${r.rows.length > 200 ? ' (showing 200)' : ''}</span></div>
     <div class="bs-table-wrap"><table class="bs-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+// ---- detection lab ----
+const labQuery = () => { const L = STATE.lab; return L.queries[L.id] == null ? Lab.getScenario(L.id).starter : L.queries[L.id]; };
+function labData() { const L = STATE.lab; if (!L.data || L.data.id !== L.id || L.data.seed !== L.seed) L.data = Lab.generateLab(L.id, L.seed); return L.data; }
+function labBody() {
+  const L = STATE.lab, sc = Lab.getScenario(L.id), d = labData(), shown = L.hints[L.id] || 0;
+  return `
+    <div class="bs-lab">
+      <p class="bs-lab-intro">The logs here carry no labels. Write a rule that finds the attack and leaves normal activity alone. Scoring also uses ${Lab.UNSEEN} datasets you have not seen.</p>
+      <div class="bs-lab-list">${Lab.SCENARIOS.map((x, i) => `<button class="bs-lab-pick${x.id === L.id ? ' active' : ''}" data-lab="${x.id}"><b>${i + 1}. ${esc(x.title)}</b><small>${L.passed[x.id] ? '✓ Passed' : 'Level ' + x.level}</small></button>`).join('')}</div>
+      <section class="bs-lab-brief">
+        <h2>${esc(sc.title)}</h2><div class="bs-detail-meta"><span class="bs-chip ghost">ATT&CK · ${esc(sc.technique)}</span></div>
+        <p>${esc(sc.brief)}</p>
+        <p>Your results must include the <code>${esc(sc.entity)}</code> column. That is what gets scored.</p>
+        <details><summary>Fields in this data</summary><dl>${sc.fields.map(([f, x]) => `<dt>${esc(f)}</dt><dd>${esc(x)}</dd>`).join('')}</dl></details>
+      </section>
+      <textarea id="bsLabSpl" aria-label="Detection rule in SPL" rows="7" spellcheck="false" autocapitalize="off" autocorrect="off">${esc(labQuery())}</textarea>
+      <div class="bs-lab-actions">
+        <button class="bs-btn" id="bsLabRun">▸ Run search</button>
+        <button class="bs-btn lab-score" id="bsLabScore">⚑ Score my rule</button>
+        <button class="bs-btn" id="bsLabHint"${shown >= sc.hints.length ? ' disabled' : ''}>Hint (${shown}/${sc.hints.length})</button>
+        <button class="bs-btn" id="bsLabNew">↻ New data</button>
+        <button class="bs-link" id="bsLabSolution">${L.solution ? 'Hide' : 'Show'} example rule</button>
+      </div>
+      ${shown ? `<ol class="bs-lab-hints">${sc.hints.slice(0, shown).map(h => `<li>${esc(h)}</li>`).join('')}</ol>` : ''}
+      ${L.solution ? `<div class="bs-lab-solution"><b>One rule that works</b><pre class="bs-log">${esc(sc.reference)}</pre><p><b>In real Splunk:</b> ${esc(sc.splunk)}</p></div>` : ''}
+      ${scoreView(L.score)}
+      <div class="bs-results">${L.result ? resultView(L.result) : `<div class="bs-empty">${d.events.length} events ready. Run your search to see what it returns.</div>`}</div>
+    </div>`;
+}
+function scoreView(r) {
+  if (!r) return '';
+  if (!r.ok) return `<div class="bs-spl-error">✗ ${esc(r.error)}</div>`;
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const list = (label, cls, xs) => xs.length ? `<h3 class="${cls}">${label}</h3><ul>${xs.slice(0, 8).map(x => `<li><code>${esc(x.value)}</code> ${esc(x.why)}</li>`).join('')}${xs.length > 8 ? `<li>and ${xs.length - 8} more</li>` : ''}</ul>` : '';
+  const head = r.passed ? 'Passed. Your rule caught every attack with no false alarms.'
+    : !r.caught ? 'Your rule has not caught an attack yet.'
+    : !r.missed ? 'Every attack caught, but the rule needs tuning.'
+    : 'Some attacks got past your rule.';
+  const here = r.shown.caught.length + r.shown.missed.length;
+  return `<div class="bs-lab-score ${r.passed ? 'good' : 'bad'}">
+    <strong>${head}</strong>
+    <p>Across ${r.datasets} datasets: ${r.caught} of ${plural(r.caught + r.missed, 'attack')} caught, ${plural(r.falseAlarms, 'false alarm')}.${r.precision == null ? '' : ` Precision ${r.precision}%, recall ${r.recall}%.`}</p>
+    ${!r.passed && !r.shown.missed.length && !r.shown.falseAlarms.length ? '<p>It is perfect on the data you can see but not on unseen data. Look for a value or threshold that fits only this dataset, or press New data.</p>' : ''}
+    <p class="bs-lab-sub">On the data you can see (${plural(here, 'attack')}):</p>
+    ${list('Caught', 'ok', r.shown.caught)}${list('Missed', 'miss', r.shown.missed)}${list('False alarms', 'fa', r.shown.falseAlarms)}
+  </div>`;
+}
+function wireLab() {
+  const L = STATE.lab, ta = $('#bsLabSpl');
+  const keep = () => { L.queries[L.id] = ta.value; saveLab(); };
+  const run = () => { keep(); L.score = null; L.result = Spl.runSpl(labData().events, ta.value); render(); };
+  ta.addEventListener('input', keep);
+  ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); } });
+  $('#bsLabRun').addEventListener('click', run);
+  $('#bsLabScore').addEventListener('click', () => {
+    keep(); L.score = Lab.scoreRule(L.id, ta.value, L.seed);
+    L.result = L.score.ok ? Spl.runSpl(labData().events, ta.value) : null;
+    if (L.score.passed) { L.passed[L.id] = true; saveLab(); }
+    render();
+  });
+  $('#bsLabHint').addEventListener('click', () => { L.hints[L.id] = (L.hints[L.id] || 0) + 1; render(); });
+  $('#bsLabNew').addEventListener('click', () => { L.seed++; L.score = L.result = null; render(); });
+  $('#bsLabSolution').addEventListener('click', () => { L.solution = !L.solution; render(); });
+  document.querySelectorAll('[data-lab]').forEach(b => b.addEventListener('click', () => { L.id = b.dataset.lab; L.score = L.result = null; L.solution = false; render(); }));
 }
 
 function queueRow(a, sel) {
@@ -176,6 +254,7 @@ function wire() {
   $('#bsNewShift').addEventListener('click', () => newShift());
   document.querySelectorAll('.bs-subtab').forEach(b => b.addEventListener('click', () => { STATE.view = b.dataset.view; render(); }));
   if (STATE.view === 'search') { wireSearch(); return; }
+  if (STATE.view === 'lab') { wireLab(); return; }
   $('#bsSev').addEventListener('change', e => { STATE.filters.severity = e.target.value; render(); });
   $('#bsStatus').addEventListener('change', e => { STATE.filters.status = e.target.value; render(); });
   const search = $('#bsSearch');
@@ -202,6 +281,6 @@ function wireSearch() {
   document.querySelectorAll('[data-ex]').forEach(b => b.addEventListener('click', () => { STATE.search.query = b.dataset.ex; runSearch(); }));
 }
 
-function boot() { newShift(1); }
+function boot() { loadLab(); newShift(1); }
 if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', boot);
 module.exports = { boot, STATE, newShift };

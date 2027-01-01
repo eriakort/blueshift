@@ -98,5 +98,44 @@ test('an unknown command is reported, not thrown', () => {
   assert(r.ok === false && /unknown command/i.test(r.error), 'unknown command error');
 });
 
+const T = [[0, 'f'], [200, 'f'], [550, 'f'], [650, 'f'], [700, 's'], [5000, 's']].map(([t, k]) => ({ _time: t, k, code: k === 'f' ? 4625 : 4624, src: 'a' })).concat({ _time: 9, k: 'x', code: 1 });
+const runT = q => { const r = runSpl(T, q); assert(r.ok, q + ' :: ' + r.error); return r.rows; };
+test('count(field) ignores empty values and field=* needs a value', () => {
+  const r = runT('| eval f=if(code=4625,1,null()) | stats count(f) as f count as n')[0];
+  assert(r.f === 4 && r.n === 7, JSON.stringify(r));
+  assert(runT('src=*').length === 6 && runT('src!=b').length === 6, 'missing field must not match');
+  assert(runT('| stats count by src').length === 1, 'rows without the by-field are dropped');
+});
+test('count(eval(...)), range and stdev', () => {
+  const r = runT('src=a | stats count(eval(code=4625)) as f range(_time) as span stdev(_time) by src')[0];
+  assert(r.f === 4 && r.span === 5000 && r['stdev(_time)'] > 0, JSON.stringify(r));
+});
+test('IN lists with commas, spaces and wildcards', () => {
+  assert(runT('code IN (4624,4625)').length === 6, 'commas');
+  assert(runT('code IN (4624, 1)').length === 3, 'comma and space');
+  assert(run('host IN ("FS-*", DB-01) NOT user=omar').rows.length === 3, 'wildcard');
+});
+test('bin buckets time', () => {
+  const r = runT('code=4625 | bin _time span=10m | stats count by _time | sort _time');
+  assert(JSON.stringify(r) === '[{"_time":0,"count":3},{"_time":600,"count":1}]', JSON.stringify(r));
+  assert(!runSpl(T, '| bin _time').ok, 'bin without span is an error');
+});
+test('streamstats: time_window and previous value', () => {
+  const r = runT('src=a | eval f=if(code=4625,1,null()) | sort 0 _time | streamstats time_window=10m count(f) as n by src | where code=4624');
+  assert(r[0].n === 3 && r[1].n === 0, JSON.stringify(r.map(x => x.n)));
+  const g = runT('src=a | sort 0 _time | streamstats window=1 current=f last(_time) as prev by src | eval gap=_time-prev');
+  assert(g[0].gap == null && g[1].gap === 200, 'gap to previous event');
+});
+test('eventstats keeps every row', () => {
+  const r = runT('src=a | eventstats count as n by src'); assert(r.length === 6 && r.every(x => x.n === 6), 'totals added');
+});
+test('null never passes where; text comparison is case-sensitive', () => {
+  assert(runT('| where nothing < 5').length === 0 && runT('| where nothing != 5').length === 0, 'null compares as null');
+  assert(run('| where user="AVA"').rows.length === 0 && run('user=AVA').rows.length === 3, 'case rules');
+});
+test('typos are reported instead of silently returning nothing', () => {
+  for (const q of ['| stats cuont by user', '| eval x=lowr(user)', '| where a b', '| stats sum', '| constructor']) assert(!runSpl(EV, q).ok, 'should fail: ' + q);
+});
+
 console.log(`\n${passed} passed, ${failed} failed, ${passed + failed} total.`);
 if (failed) process.exit(1);

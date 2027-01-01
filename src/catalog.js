@@ -24,8 +24,19 @@ const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 const SEV_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
 const VERDICTS = ['true-positive', 'false-positive', 'benign'];
 
-// The detection archetypes. ev() returns raw log lines (newest last). The hidden
-// `verdicts` weighting is the ground truth a learner's disposition is graded on.
+// "Now" for every simulated environment, as epoch seconds (2026-01-12 10:15 UTC).
+// Fixed, so the same seed always gives the same timestamps.
+const NOW = Date.UTC(2026, 0, 12, 10, 15, 0) / 1000;
+
+// Enrichment an analyst would look up (CMDB, tickets, intel). Kept in its own index.
+const ctx = raw => ({ raw, index: 'context', sourcetype: raw.split(':')[0], signature: 'context', action: 'info' });
+const byTruth = (c, tp, fp, benign) => ({ 'true-positive': tp, 'false-positive': fp, benign })[c.truth];
+
+// The detection archetypes. ev() returns log lines, oldest first: a string, or
+// { raw, ...fields } to override the event's indexed fields. The evidence must
+// differ for each verdict, or the grading would be a guess (see model.test.js).
+// The `verdicts` weighting is the ground truth a disposition is graded on:
+//   false-positive = the rule misread the activity; benign = real but authorized.
 const ARCHETYPES = [
   {
     key: 'ssh-brute-force', severity: 'high', category: 'Credential Access',
@@ -36,7 +47,8 @@ const ARCHETYPES = [
     ev: c => [
       ...Array.from({ length: 5 }, (_, i) => `sshd[${1200 + i}]: Failed password for ${c.user} from ${c.srcIp} port ${40000 + i * 7} ssh2`),
       `sshd: ${c.failCount} failed login attempts for ${c.user} from ${c.srcIp} in 90s`,
-      c.truth === 'true-positive' ? `sshd: Accepted password for ${c.user} from ${c.srcIp}  <-- successful login after failures` : `sshd: connection closed by ${c.srcIp} [preauth]`
+      c.truth === 'true-positive' ? { raw: `sshd: Accepted password for ${c.user} from ${c.srcIp} port 40042 ssh2`, signature: 'ssh_auth_success', action: 'success' } : `sshd: connection closed by ${c.srcIp} [preauth]`,
+      ctx(byTruth(c, `cmdb: ${c.srcIp} is not a known asset`, `cmdb: ${c.srcIp} is the off-site backup server; its job still uses ${c.user}'s expired password`, `change-mgmt: ${c.srcIp} belongs to the penetration test authorized in CR-${c.cr}`))
     ],
     reco: c => `Confirm whether the source ${c.srcIp} is expected. If not, block it at the firewall, force a password reset for ${c.user}, and check for a successful login after the failures.`
   },
@@ -48,8 +60,11 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 5], ['false-positive', 4], ['benign', 1]],
     ev: c => [
       `Security 4625: An account failed to log on. Account: ${c.user}. Source: ${c.srcIp}. Type: 10 (RemoteInteractive)`,
-      `Security 4625: ${c.failCount} failures in 2 minutes for ${c.user}`,
-      c.truth === 'false-positive' ? `Service account ${c.user} mapped to a scheduled task with a stale password` : `Security 4740: User account ${c.user} was locked out`
+      `Security 4625: An account failed to log on. Account: ${c.user}. Source: ${c.srcIp}. Type: 10 (RemoteInteractive)`,
+      `Security 4625: An account failed to log on. Account: ${c.user}. Source: ${c.srcIp}. Type: 10 (RemoteInteractive)`,
+      ctx(`correlation: ${c.failCount} failures in 2 minutes for ${c.user}`),
+      { raw: `Security 4740: User account ${c.user} was locked out`, signature: 'account_lockout', action: 'success' },
+      ctx(byTruth(c, `cmdb: ${c.srcIp} is not a known asset; ${c.user} says they were not signing in`, `cmdb: ${c.user} runs a scheduled task on ${c.srcIp} with a stale saved password`, `helpdesk: ${c.user} confirmed by callback that they mistyped a new password from ${c.srcIp}`))
     ],
     reco: c => `Check if ${c.user} is a service/automation account with a stale credential (common false positive). Otherwise treat as targeted guessing: isolate the source and review lateral movement.`
   },
@@ -62,7 +77,7 @@ const ARCHETYPES = [
     ev: c => [
       `firewall: ${c.srcIp} probed ${c.hostCount} hosts on ports 22,80,443,445,3389 in 30s`,
       `IDS: SCAN TCP SYN sweep from ${c.srcIp}`,
-      c.truth === 'benign' ? `asset-mgmt: ${c.srcIp} is the authorized vulnerability scanner (Nessus) per CMDB` : `firewall: ${c.srcIp} not found in asset inventory`
+      ctx(byTruth(c, `cmdb: ${c.srcIp} not found in asset inventory`, `cmdb: ${c.srcIp} is a load balancer; the probes are health checks of its own pool, not a scan`, `cmdb: ${c.srcIp} is the authorized vulnerability scanner, inside its scan window`))
     ],
     reco: c => `Correlate ${c.srcIp} against the CMDB — authorized vulnerability scanners trip this rule constantly (benign). If unknown, it is reconnaissance: contain the source and watch for follow-on exploitation.`
   },
@@ -74,8 +89,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 8], ['false-positive', 1], ['benign', 1]],
     ev: c => [
       `proxy: ${c.asset.ip} -> ${c.extIp} GET /${c.beaconPath} every 60s (+/- 3s jitter)`,
-      `threat-intel: ${c.extIp} flagged newly-registered domain, low reputation`,
-      `edr: beaconing process ${c.proc} with no signed publisher on ${c.asset.hostname}`
+      ctx(byTruth(c, `threat-intel: ${c.extIp} hosts a newly registered domain, low reputation`, `threat-intel: the listing for ${c.extIp} is stale; the address now belongs to a major CDN`, `cmdb: ${c.extIp} is the approved monitoring vendor; a 60s heartbeat is expected`)),
+      ctx(byTruth(c, `edr: beaconing process ${c.proc} on ${c.asset.hostname} has no signed publisher`, `edr: process on ${c.asset.hostname} is a browser tab refreshing a news page`, `edr: process on ${c.asset.hostname} is the signed monitoring agent`))
     ],
     reco: c => `Strong C2 indicator: regular low-jitter beaconing to a low-reputation host. Isolate ${c.asset.hostname} from the network, capture the process ${c.proc}, and block ${c.extIp} at the proxy/firewall.`
   },
@@ -88,7 +103,7 @@ const ARCHETYPES = [
     ev: c => [
       `email-gw: message to ${c.user} from ${c.extUser} matched phishing signature "invoice-credential-harvest"`,
       `proxy: ${c.user} visited hxxps://${c.phishDomain}/login (credential form)`,
-      c.truth === 'true-positive' ? `idp: successful auth for ${c.user} from new ASN minutes later` : `proxy: page blocked by web filter before submission`
+      ctx(byTruth(c, `idp: successful sign-in for ${c.user} from a new ASN minutes later`, `email-gw: re-analysis found ${c.phishDomain} is a genuine supplier portal; signature matched on wording only`, `awareness: ${c.phishDomain} is this month's authorized phishing simulation`))
     ],
     reco: c => `Determine whether credentials were submitted. If the filter blocked the page it may be contained; if a login from a new location followed, reset ${c.user}'s password, revoke sessions, and enable step-up MFA.`
   },
@@ -100,8 +115,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 4], ['false-positive', 5], ['benign', 1]],
     ev: c => [
       `edr: powershell.exe -nop -w hidden -enc ${c.b64}... launched by ${c.user}`,
-      `edr: parent process ${c.truth === 'true-positive' ? 'winword.exe (macro)' : 'ConfigMgr agent'}`,
-      c.truth === 'false-positive' ? `cmdb: host is managed by SCCM; encoded commands are routine for software deployment` : `edr: child process reached out to ${c.extIp}`
+      `edr: parent process ${byTruth(c, 'winword.exe (macro)', 'ConfigMgr agent', 'explorer.exe')}`,
+      byTruth(c, `edr: child process connected to ${c.extIp}`, ctx(`cmdb: host is managed by ConfigMgr; encoded commands are routine for software deployment`), ctx(`change-mgmt: CR-${c.cr} covers ${c.user} running this admin script by hand`))
     ],
     reco: c => `Decode the command and check the parent process. Spawned from Office/macro with network egress = malicious; spawned from a management agent (SCCM/Intune) is a common false positive.`
   },
@@ -114,7 +129,7 @@ const ARCHETYPES = [
     ev: c => [
       `Security 4672: Special privileges assigned to ${c.user} on ${c.asset.hostname}`,
       `Security 4732: ${c.user} added to the local Administrators group`,
-      c.truth === 'false-positive' ? `change-mgmt: approved change CR-${c.cr} grants temporary admin for software install` : `no approved change record for this elevation`
+      ctx(byTruth(c, `change-mgmt: no approved change record for this elevation`, `iam: ${c.user} was already an administrator; policy refresh re-applied the same membership`, `change-mgmt: approved change CR-${c.cr} grants ${c.user} temporary admin for a software install`))
     ],
     reco: c => `Cross-reference against change management. An approved change (CR) makes this benign; with no record, revoke the privilege, investigate how it was obtained, and hunt for a local exploit.`
   },
@@ -125,9 +140,9 @@ const ARCHETYPES = [
     title: c => `Large outbound transfer from ${c.asset.hostname} (${c.mb} MB)`,
     verdicts: [['true-positive', 6], ['false-positive', 3], ['benign', 1]],
     ev: c => [
-      `dlp: ${c.asset.ip} uploaded ${c.mb} MB to ${c.extIp} over ${c.proto} in 4 min`,
+      { raw: `dlp: ${c.asset.ip} uploaded ${c.mb} MB to ${c.extIp} over ${c.proto} in 4 min`, bytes: c.mb * 1048576 },
       `dlp: ${c.docCount} documents matched classification "Confidential"`,
-      c.truth === 'benign' ? `cmdb: ${c.extIp} is the sanctioned backup provider endpoint` : `threat-intel: ${c.extIp} is an anonymous file-sharing service`
+      ctx(byTruth(c, `threat-intel: ${c.extIp} is an anonymous file-sharing service`, `dlp: manual review found only a "Confidential" template footer; the files are public brochures`, `cmdb: ${c.extIp} is the sanctioned backup provider endpoint`))
     ],
     reco: c => `Identify the destination ${c.extIp}: a sanctioned backup/SaaS endpoint is benign, an anonymous file-share is exfiltration. If unsanctioned, block egress, preserve the host, and scope what left.`
   },
@@ -139,8 +154,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 4], ['false-positive', 5], ['benign', 1]],
     ev: c => [
       `idp: ${c.user} signed in from ${c.geoA} at 09:02`,
-      `idp: ${c.user} signed in from ${c.geoB} at 09:41 (1,100 km apart)`,
-      c.truth === 'false-positive' ? `idp: second login sourced from the corporate VPN egress in ${c.geoB}` : `idp: second login from residential ASN, new device`
+      `idp: ${c.user} signed in from ${c.geoB} at 09:41 (too far to travel in 39 minutes)`,
+      ctx(byTruth(c, `idp: second login from a residential ASN on a new device`, `idp: second login came through the corporate VPN egress in ${c.geoB}`, `helpdesk: ticket HD-${c.cr} authorizes a support contractor in ${c.geoB} to use this shared account`))
     ],
     reco: c => `Check whether the second login came through a corporate VPN egress (common false positive) or a new device/ASN. If genuinely impossible, treat the account as compromised: revoke sessions and reset.`
   },
@@ -151,11 +166,11 @@ const ARCHETYPES = [
     title: c => `MFA push flood targeting ${c.user}`,
     verdicts: [['true-positive', 6], ['false-positive', 2], ['benign', 2]],
     ev: c => [
-      `idp: ${c.pushCount} MFA push requests for ${c.user} in 10 minutes, all denied`,
-      `idp: password for ${c.user} was valid on each attempt (attacker has the password)`,
-      c.truth === 'true-positive' ? `idp: one push eventually APPROVED from ${c.srcIp}` : `idp: all pushes denied; user reported the prompts`
+      `idp: ${c.pushCount} MFA push requests for ${c.user} in 10 minutes`,
+      `idp: password for ${c.user} was valid on each attempt`,
+      byTruth(c, { raw: `idp: one push eventually APPROVED for a sign-in from ${c.srcIp}`, action: 'success' }, ctx(`idp: requests came from ${c.user}'s own managed laptop, where a mail client was stuck in a retry loop`), ctx(`change-mgmt: authorized red-team exercise CR-${c.cr} targets ${c.user}; all pushes denied`))
     ],
-    reco: c => `The password is already known to the attacker. If any push was approved, the account is compromised — reset and revoke now. Either way, move ${c.user} to number-matching/phishing-resistant MFA.`
+    reco: c => `Find out where the requests came from. From an unknown source, the password is already known to the attacker; if any push was approved, the account is compromised — reset and revoke now. Either way, move ${c.user} to number-matching/phishing-resistant MFA.`
   },
   {
     key: 'av-detection', severity: 'medium', category: 'Execution',
@@ -165,8 +180,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 5], ['false-positive', 3], ['benign', 2]],
     ev: c => [
       `av: ${c.malware} detected in C:\\Users\\${c.user}\\Downloads\\${c.file}`,
-      c.truth === 'benign' ? `av: file is the EICAR test string (harmless AV test)` : `av: quarantine FAILED — file was already executed`,
-      `edr: ${c.truth === 'true-positive' ? 'process spawned before quarantine' : 'no child processes observed'}`
+      byTruth(c, `av: quarantine FAILED — file was already executed`, `av: quarantined; vendor has since withdrawn this signature`, `av: quarantined; file content is the EICAR test string`),
+      ctx(byTruth(c, `edr: process spawned before quarantine`, `cmdb: file hash matches a signed in-house installer`, `change-mgmt: CR-${c.cr} schedules an antivirus test on this host`))
     ],
     reco: c => `Confirm the detection quarantined successfully and whether the file executed. EICAR test files are benign; a real sample that ran before quarantine needs host isolation and a full investigation.`
   },
@@ -179,10 +194,10 @@ const ARCHETYPES = [
     ev: c => [
       `Security 4720: user account ${c.newAcct} was created by ${c.user}`,
       `Security 4728: ${c.newAcct} added to Domain Admins`,
-      c.truth === 'false-positive' ? `hr/onboarding ticket HR-${c.cr} requests admin for new IT hire` : `account created outside business hours, no ticket`
+      ctx(byTruth(c, `iam: account created outside business hours, no ticket`, `iam: directory migration re-imported the existing account ${c.newAcct}; nothing new was granted`, `hr: onboarding ticket HR-${c.cr} requests admin for a new IT hire`))
     ],
     reco: c => `Verify against onboarding/change tickets. A legitimate IT hire is benign; an account created off-hours with no ticket and immediate Domain Admin rights is persistence — disable it and investigate the creator ${c.user}.`
   }
 ];
 
-module.exports = { FIRST, LAST, DEPTS, ROLES, SEVERITIES, SEV_RANK, VERDICTS, ARCHETYPES };
+module.exports = { FIRST, LAST, DEPTS, ROLES, SEVERITIES, SEV_RANK, VERDICTS, ARCHETYPES, NOW };

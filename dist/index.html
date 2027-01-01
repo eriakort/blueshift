@@ -137,6 +137,40 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); 
 .bs-table td { padding: 8px 12px; border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); font-family: var(--mono); white-space: nowrap; color: #cfe0f5; }
 .bs-table td.num { text-align: right; color: var(--accent-2); }
 .bs-table tbody tr:hover { background: var(--raise); }
+
+/* detection lab */
+.bs-lab { max-width: 1100px; }
+.bs-lab-intro { color: var(--muted); margin: 0 0 14px; max-width: 75ch; }
+.bs-lab-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-bottom: 18px; }
+.bs-lab-pick { text-align: left; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 9px; padding: 9px 12px; cursor: pointer; }
+.bs-lab-pick:hover { background: var(--raise); }
+.bs-lab-pick.active { border-color: var(--accent); background: var(--raise); }
+.bs-lab-pick b { display: block; font-size: 13px; line-height: 1.35; }
+.bs-lab-pick small { color: var(--muted); }
+.bs-lab-brief h2 { margin: 0 0 6px; font-size: 18px; }
+.bs-lab-brief p { max-width: 75ch; margin: 10px 0; }
+.bs-lab code { font-family: var(--mono); font-size: 12px; color: var(--accent-2); }
+.bs-lab summary { cursor: pointer; color: var(--accent); }
+.bs-lab dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 10px 0; }
+.bs-lab dt { font-family: var(--mono); font-size: 12px; color: var(--accent-2); }
+.bs-lab dd { margin: 0; color: var(--muted); }
+#bsLabSpl { display: block; width: 100%; margin-top: 14px; background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 9px; padding: 12px; font: 13px/1.55 var(--mono); resize: vertical; }
+#bsLabSpl:focus { outline: none; border-color: var(--accent); }
+.bs-lab-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 14px; }
+.bs-btn.lab-score { background: var(--accent); border-color: var(--accent); color: #06101f; font-weight: 600; }
+.bs-btn:disabled { opacity: .5; cursor: default; }
+.bs-lab-hints { margin: 0 0 14px; padding-left: 22px; max-width: 75ch; }
+.bs-lab-hints li { margin-bottom: 6px; }
+.bs-lab-solution { margin-bottom: 14px; }
+.bs-lab-score { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 12px 16px; margin-bottom: 14px; }
+.bs-lab-score.good { border-color: var(--good); }
+.bs-lab-score.bad { border-color: var(--warn); }
+.bs-lab-score p { margin: 6px 0; }
+.bs-lab-sub { color: var(--muted); }
+.bs-lab-score h3 { font-size: 13px; margin: 10px 0 4px; }
+.bs-lab-score h3.ok { color: var(--good); } .bs-lab-score h3.miss { color: var(--critical); } .bs-lab-score h3.fa { color: var(--warn); }
+.bs-lab-score ul { margin: 0; padding-left: 20px; }
+@media (max-width: 1000px) { .bs-shell { height: auto; } .bs-main { padding: 16px 14px; min-width: 0; } .bs-lab-list { grid-template-columns: 1fr 1fr; } #bsLabSpl { font-size: 16px; } .bs-log { white-space: pre-wrap; overflow-wrap: anywhere; } }
 </style>
 </head>
 <body><div id="app"></div><script>
@@ -205,8 +239,19 @@ const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 const SEV_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
 const VERDICTS = ['true-positive', 'false-positive', 'benign'];
 
-// The detection archetypes. ev() returns raw log lines (newest last). The hidden
-// `verdicts` weighting is the ground truth a learner's disposition is graded on.
+// "Now" for every simulated environment, as epoch seconds (2026-01-12 10:15 UTC).
+// Fixed, so the same seed always gives the same timestamps.
+const NOW = Date.UTC(2026, 0, 12, 10, 15, 0) / 1000;
+
+// Enrichment an analyst would look up (CMDB, tickets, intel). Kept in its own index.
+const ctx = raw => ({ raw, index: 'context', sourcetype: raw.split(':')[0], signature: 'context', action: 'info' });
+const byTruth = (c, tp, fp, benign) => ({ 'true-positive': tp, 'false-positive': fp, benign })[c.truth];
+
+// The detection archetypes. ev() returns log lines, oldest first: a string, or
+// { raw, ...fields } to override the event's indexed fields. The evidence must
+// differ for each verdict, or the grading would be a guess (see model.test.js).
+// The `verdicts` weighting is the ground truth a disposition is graded on:
+//   false-positive = the rule misread the activity; benign = real but authorized.
 const ARCHETYPES = [
   {
     key: 'ssh-brute-force', severity: 'high', category: 'Credential Access',
@@ -217,7 +262,8 @@ const ARCHETYPES = [
     ev: c => [
       ...Array.from({ length: 5 }, (_, i) => `sshd[${1200 + i}]: Failed password for ${c.user} from ${c.srcIp} port ${40000 + i * 7} ssh2`),
       `sshd: ${c.failCount} failed login attempts for ${c.user} from ${c.srcIp} in 90s`,
-      c.truth === 'true-positive' ? `sshd: Accepted password for ${c.user} from ${c.srcIp}  <-- successful login after failures` : `sshd: connection closed by ${c.srcIp} [preauth]`
+      c.truth === 'true-positive' ? { raw: `sshd: Accepted password for ${c.user} from ${c.srcIp} port 40042 ssh2`, signature: 'ssh_auth_success', action: 'success' } : `sshd: connection closed by ${c.srcIp} [preauth]`,
+      ctx(byTruth(c, `cmdb: ${c.srcIp} is not a known asset`, `cmdb: ${c.srcIp} is the off-site backup server; its job still uses ${c.user}'s expired password`, `change-mgmt: ${c.srcIp} belongs to the penetration test authorized in CR-${c.cr}`))
     ],
     reco: c => `Confirm whether the source ${c.srcIp} is expected. If not, block it at the firewall, force a password reset for ${c.user}, and check for a successful login after the failures.`
   },
@@ -229,8 +275,11 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 5], ['false-positive', 4], ['benign', 1]],
     ev: c => [
       `Security 4625: An account failed to log on. Account: ${c.user}. Source: ${c.srcIp}. Type: 10 (RemoteInteractive)`,
-      `Security 4625: ${c.failCount} failures in 2 minutes for ${c.user}`,
-      c.truth === 'false-positive' ? `Service account ${c.user} mapped to a scheduled task with a stale password` : `Security 4740: User account ${c.user} was locked out`
+      `Security 4625: An account failed to log on. Account: ${c.user}. Source: ${c.srcIp}. Type: 10 (RemoteInteractive)`,
+      `Security 4625: An account failed to log on. Account: ${c.user}. Source: ${c.srcIp}. Type: 10 (RemoteInteractive)`,
+      ctx(`correlation: ${c.failCount} failures in 2 minutes for ${c.user}`),
+      { raw: `Security 4740: User account ${c.user} was locked out`, signature: 'account_lockout', action: 'success' },
+      ctx(byTruth(c, `cmdb: ${c.srcIp} is not a known asset; ${c.user} says they were not signing in`, `cmdb: ${c.user} runs a scheduled task on ${c.srcIp} with a stale saved password`, `helpdesk: ${c.user} confirmed by callback that they mistyped a new password from ${c.srcIp}`))
     ],
     reco: c => `Check if ${c.user} is a service/automation account with a stale credential (common false positive). Otherwise treat as targeted guessing: isolate the source and review lateral movement.`
   },
@@ -243,7 +292,7 @@ const ARCHETYPES = [
     ev: c => [
       `firewall: ${c.srcIp} probed ${c.hostCount} hosts on ports 22,80,443,445,3389 in 30s`,
       `IDS: SCAN TCP SYN sweep from ${c.srcIp}`,
-      c.truth === 'benign' ? `asset-mgmt: ${c.srcIp} is the authorized vulnerability scanner (Nessus) per CMDB` : `firewall: ${c.srcIp} not found in asset inventory`
+      ctx(byTruth(c, `cmdb: ${c.srcIp} not found in asset inventory`, `cmdb: ${c.srcIp} is a load balancer; the probes are health checks of its own pool, not a scan`, `cmdb: ${c.srcIp} is the authorized vulnerability scanner, inside its scan window`))
     ],
     reco: c => `Correlate ${c.srcIp} against the CMDB — authorized vulnerability scanners trip this rule constantly (benign). If unknown, it is reconnaissance: contain the source and watch for follow-on exploitation.`
   },
@@ -255,8 +304,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 8], ['false-positive', 1], ['benign', 1]],
     ev: c => [
       `proxy: ${c.asset.ip} -> ${c.extIp} GET /${c.beaconPath} every 60s (+/- 3s jitter)`,
-      `threat-intel: ${c.extIp} flagged newly-registered domain, low reputation`,
-      `edr: beaconing process ${c.proc} with no signed publisher on ${c.asset.hostname}`
+      ctx(byTruth(c, `threat-intel: ${c.extIp} hosts a newly registered domain, low reputation`, `threat-intel: the listing for ${c.extIp} is stale; the address now belongs to a major CDN`, `cmdb: ${c.extIp} is the approved monitoring vendor; a 60s heartbeat is expected`)),
+      ctx(byTruth(c, `edr: beaconing process ${c.proc} on ${c.asset.hostname} has no signed publisher`, `edr: process on ${c.asset.hostname} is a browser tab refreshing a news page`, `edr: process on ${c.asset.hostname} is the signed monitoring agent`))
     ],
     reco: c => `Strong C2 indicator: regular low-jitter beaconing to a low-reputation host. Isolate ${c.asset.hostname} from the network, capture the process ${c.proc}, and block ${c.extIp} at the proxy/firewall.`
   },
@@ -269,7 +318,7 @@ const ARCHETYPES = [
     ev: c => [
       `email-gw: message to ${c.user} from ${c.extUser} matched phishing signature "invoice-credential-harvest"`,
       `proxy: ${c.user} visited hxxps://${c.phishDomain}/login (credential form)`,
-      c.truth === 'true-positive' ? `idp: successful auth for ${c.user} from new ASN minutes later` : `proxy: page blocked by web filter before submission`
+      ctx(byTruth(c, `idp: successful sign-in for ${c.user} from a new ASN minutes later`, `email-gw: re-analysis found ${c.phishDomain} is a genuine supplier portal; signature matched on wording only`, `awareness: ${c.phishDomain} is this month's authorized phishing simulation`))
     ],
     reco: c => `Determine whether credentials were submitted. If the filter blocked the page it may be contained; if a login from a new location followed, reset ${c.user}'s password, revoke sessions, and enable step-up MFA.`
   },
@@ -281,8 +330,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 4], ['false-positive', 5], ['benign', 1]],
     ev: c => [
       `edr: powershell.exe -nop -w hidden -enc ${c.b64}... launched by ${c.user}`,
-      `edr: parent process ${c.truth === 'true-positive' ? 'winword.exe (macro)' : 'ConfigMgr agent'}`,
-      c.truth === 'false-positive' ? `cmdb: host is managed by SCCM; encoded commands are routine for software deployment` : `edr: child process reached out to ${c.extIp}`
+      `edr: parent process ${byTruth(c, 'winword.exe (macro)', 'ConfigMgr agent', 'explorer.exe')}`,
+      byTruth(c, `edr: child process connected to ${c.extIp}`, ctx(`cmdb: host is managed by ConfigMgr; encoded commands are routine for software deployment`), ctx(`change-mgmt: CR-${c.cr} covers ${c.user} running this admin script by hand`))
     ],
     reco: c => `Decode the command and check the parent process. Spawned from Office/macro with network egress = malicious; spawned from a management agent (SCCM/Intune) is a common false positive.`
   },
@@ -295,7 +344,7 @@ const ARCHETYPES = [
     ev: c => [
       `Security 4672: Special privileges assigned to ${c.user} on ${c.asset.hostname}`,
       `Security 4732: ${c.user} added to the local Administrators group`,
-      c.truth === 'false-positive' ? `change-mgmt: approved change CR-${c.cr} grants temporary admin for software install` : `no approved change record for this elevation`
+      ctx(byTruth(c, `change-mgmt: no approved change record for this elevation`, `iam: ${c.user} was already an administrator; policy refresh re-applied the same membership`, `change-mgmt: approved change CR-${c.cr} grants ${c.user} temporary admin for a software install`))
     ],
     reco: c => `Cross-reference against change management. An approved change (CR) makes this benign; with no record, revoke the privilege, investigate how it was obtained, and hunt for a local exploit.`
   },
@@ -306,9 +355,9 @@ const ARCHETYPES = [
     title: c => `Large outbound transfer from ${c.asset.hostname} (${c.mb} MB)`,
     verdicts: [['true-positive', 6], ['false-positive', 3], ['benign', 1]],
     ev: c => [
-      `dlp: ${c.asset.ip} uploaded ${c.mb} MB to ${c.extIp} over ${c.proto} in 4 min`,
+      { raw: `dlp: ${c.asset.ip} uploaded ${c.mb} MB to ${c.extIp} over ${c.proto} in 4 min`, bytes: c.mb * 1048576 },
       `dlp: ${c.docCount} documents matched classification "Confidential"`,
-      c.truth === 'benign' ? `cmdb: ${c.extIp} is the sanctioned backup provider endpoint` : `threat-intel: ${c.extIp} is an anonymous file-sharing service`
+      ctx(byTruth(c, `threat-intel: ${c.extIp} is an anonymous file-sharing service`, `dlp: manual review found only a "Confidential" template footer; the files are public brochures`, `cmdb: ${c.extIp} is the sanctioned backup provider endpoint`))
     ],
     reco: c => `Identify the destination ${c.extIp}: a sanctioned backup/SaaS endpoint is benign, an anonymous file-share is exfiltration. If unsanctioned, block egress, preserve the host, and scope what left.`
   },
@@ -320,8 +369,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 4], ['false-positive', 5], ['benign', 1]],
     ev: c => [
       `idp: ${c.user} signed in from ${c.geoA} at 09:02`,
-      `idp: ${c.user} signed in from ${c.geoB} at 09:41 (1,100 km apart)`,
-      c.truth === 'false-positive' ? `idp: second login sourced from the corporate VPN egress in ${c.geoB}` : `idp: second login from residential ASN, new device`
+      `idp: ${c.user} signed in from ${c.geoB} at 09:41 (too far to travel in 39 minutes)`,
+      ctx(byTruth(c, `idp: second login from a residential ASN on a new device`, `idp: second login came through the corporate VPN egress in ${c.geoB}`, `helpdesk: ticket HD-${c.cr} authorizes a support contractor in ${c.geoB} to use this shared account`))
     ],
     reco: c => `Check whether the second login came through a corporate VPN egress (common false positive) or a new device/ASN. If genuinely impossible, treat the account as compromised: revoke sessions and reset.`
   },
@@ -332,11 +381,11 @@ const ARCHETYPES = [
     title: c => `MFA push flood targeting ${c.user}`,
     verdicts: [['true-positive', 6], ['false-positive', 2], ['benign', 2]],
     ev: c => [
-      `idp: ${c.pushCount} MFA push requests for ${c.user} in 10 minutes, all denied`,
-      `idp: password for ${c.user} was valid on each attempt (attacker has the password)`,
-      c.truth === 'true-positive' ? `idp: one push eventually APPROVED from ${c.srcIp}` : `idp: all pushes denied; user reported the prompts`
+      `idp: ${c.pushCount} MFA push requests for ${c.user} in 10 minutes`,
+      `idp: password for ${c.user} was valid on each attempt`,
+      byTruth(c, { raw: `idp: one push eventually APPROVED for a sign-in from ${c.srcIp}`, action: 'success' }, ctx(`idp: requests came from ${c.user}'s own managed laptop, where a mail client was stuck in a retry loop`), ctx(`change-mgmt: authorized red-team exercise CR-${c.cr} targets ${c.user}; all pushes denied`))
     ],
-    reco: c => `The password is already known to the attacker. If any push was approved, the account is compromised — reset and revoke now. Either way, move ${c.user} to number-matching/phishing-resistant MFA.`
+    reco: c => `Find out where the requests came from. From an unknown source, the password is already known to the attacker; if any push was approved, the account is compromised — reset and revoke now. Either way, move ${c.user} to number-matching/phishing-resistant MFA.`
   },
   {
     key: 'av-detection', severity: 'medium', category: 'Execution',
@@ -346,8 +395,8 @@ const ARCHETYPES = [
     verdicts: [['true-positive', 5], ['false-positive', 3], ['benign', 2]],
     ev: c => [
       `av: ${c.malware} detected in C:\\Users\\${c.user}\\Downloads\\${c.file}`,
-      c.truth === 'benign' ? `av: file is the EICAR test string (harmless AV test)` : `av: quarantine FAILED — file was already executed`,
-      `edr: ${c.truth === 'true-positive' ? 'process spawned before quarantine' : 'no child processes observed'}`
+      byTruth(c, `av: quarantine FAILED — file was already executed`, `av: quarantined; vendor has since withdrawn this signature`, `av: quarantined; file content is the EICAR test string`),
+      ctx(byTruth(c, `edr: process spawned before quarantine`, `cmdb: file hash matches a signed in-house installer`, `change-mgmt: CR-${c.cr} schedules an antivirus test on this host`))
     ],
     reco: c => `Confirm the detection quarantined successfully and whether the file executed. EICAR test files are benign; a real sample that ran before quarantine needs host isolation and a full investigation.`
   },
@@ -360,13 +409,13 @@ const ARCHETYPES = [
     ev: c => [
       `Security 4720: user account ${c.newAcct} was created by ${c.user}`,
       `Security 4728: ${c.newAcct} added to Domain Admins`,
-      c.truth === 'false-positive' ? `hr/onboarding ticket HR-${c.cr} requests admin for new IT hire` : `account created outside business hours, no ticket`
+      ctx(byTruth(c, `iam: account created outside business hours, no ticket`, `iam: directory migration re-imported the existing account ${c.newAcct}; nothing new was granted`, `hr: onboarding ticket HR-${c.cr} requests admin for a new IT hire`))
     ],
     reco: c => `Verify against onboarding/change tickets. A legitimate IT hire is benign; an account created off-hours with no ticket and immediate Domain Admin rights is persistence — disable it and investigate the creator ${c.user}.`
   }
 ];
 
-module.exports = { FIRST, LAST, DEPTS, ROLES, SEVERITIES, SEV_RANK, VERDICTS, ARCHETYPES };
+module.exports = { FIRST, LAST, DEPTS, ROLES, SEVERITIES, SEV_RANK, VERDICTS, ARCHETYPES, NOW };
 
 });
 __def("./model", function(module, exports, require){
@@ -419,7 +468,7 @@ function makeContext(rng, asset) {
     geoA: rng.pick(['London, UK', 'Berlin, DE', 'Austin, US', 'Toronto, CA']),
     geoB: rng.pick(['Lagos, NG', 'Manila, PH', 'São Paulo, BR', 'Kyiv, UA']),
     pushCount: rng.int(8, 60),
-    malware: rng.pick(['Trojan.GenericKD', 'Win32/Emotet', 'EICAR-Test', 'Ransom.Conti', 'PUA.CoinMiner']),
+    malware: rng.pick(['Trojan.GenericKD', 'Win32/Emotet', 'Ransom.Conti', 'PUA.CoinMiner']),
     file: rng.pick(['invoice_2024.doc.exe', 'setup.scr', 'payroll.xlsm', 'update.bin']),
     newAcct: rng.pick(['svc_backup', 'admin2', 'helpdesk_tmp', 'ops_adm'])
   };
@@ -435,12 +484,13 @@ function buildAlerts(rng, assets, n) {
     const ctx = makeContext(rng, asset); ctx.truth = truth;
     let severity = arch.severity;
     if (asset.criticality === 'critical' && severity !== 'critical' && rng.chance(0.6)) severity = BUMP[severity];
+    const lines = arch.ev(ctx).map(l => typeof l === 'string' ? { raw: l } : l);
     alerts.push({
       id: 'AL-' + String(4100 + i),
       archetype: arch.key, title: arch.title(ctx), severity,
       category: arch.category, tactic: arch.tactic, techniqueId: arch.techniqueId, technique: arch.technique,
       rule: arch.rule, asset: { id: asset.id, hostname: asset.hostname, ip: asset.ip, role: asset.role, criticality: asset.criticality, owner: asset.owner },
-      user: ctx.user, minutesAgo, events: arch.ev(ctx), recommendation: arch.reco(ctx),
+      user: ctx.user, minutesAgo, events: lines.map(l => l.raw), records: lines, extIp: ctx.extIp, recommendation: arch.reco(ctx),
       truth,                                   // hidden ground truth (not shown until triaged)
       status: 'new', analystVerdict: null
     });
@@ -454,19 +504,23 @@ const EV_MAP = {
   'ssh-brute-force': { index: 'auth', sourcetype: 'linux_secure', dest_port: 22, signature: 'ssh_auth_failure', action: 'failure' },
   'rdp-brute-force': { index: 'auth', sourcetype: 'wineventlog:security', dest_port: 3389, signature: 'win_logon_failure', action: 'failure' },
   'port-scan': { index: 'network', sourcetype: 'pan:traffic', dest_port: 0, signature: 'port_scan', action: 'blocked' },
-  'c2-beacon': { index: 'network', sourcetype: 'proxy', dest_port: 443, signature: 'c2_beacon', action: 'allowed' },
-  'phishing-click': { index: 'proxy', sourcetype: 'proxy', dest_port: 443, signature: 'phishing_url_click', action: 'allowed' },
+  'c2-beacon': { index: 'network', sourcetype: 'proxy', dest_port: 443, signature: 'c2_beacon', action: 'allowed', outbound: true },
+  'phishing-click': { index: 'proxy', sourcetype: 'proxy', dest_port: 443, signature: 'phishing_url_click', action: 'allowed', outbound: true },
   'suspicious-powershell': { index: 'endpoint', sourcetype: 'edr:process', dest_port: 0, signature: 'encoded_powershell', action: 'allowed' },
   'priv-esc': { index: 'auth', sourcetype: 'wineventlog:security', dest_port: 0, signature: 'privilege_assigned', action: 'success' },
-  'data-exfil': { index: 'dlp', sourcetype: 'dlp:transfer', dest_port: 443, signature: 'large_outbound_transfer', action: 'allowed' },
+  'data-exfil': { index: 'dlp', sourcetype: 'dlp:transfer', dest_port: 443, signature: 'large_outbound_transfer', action: 'allowed', outbound: true },
   'impossible-travel': { index: 'identity', sourcetype: 'idp:signin', dest_port: 443, signature: 'impossible_travel', action: 'success' },
   'mfa-fatigue': { index: 'identity', sourcetype: 'idp:mfa', dest_port: 443, signature: 'mfa_push_flood', action: 'denied' },
   'av-detection': { index: 'endpoint', sourcetype: 'av:detection', dest_port: 0, signature: 'malware_detected', action: 'blocked' },
   'new-admin-account': { index: 'auth', sourcetype: 'wineventlog:security', dest_port: 0, signature: 'account_created', action: 'success' }
 };
 const NOISE = [
+  // Everyday typos and stale passwords: same signatures as the attacks, so a search
+  // for failures alone is not a detection.
+  { index: 'auth', sourcetype: 'linux_secure', signature: 'ssh_auth_failure', action: 'failure', port: 22 },
+  { index: 'auth', sourcetype: 'wineventlog:security', signature: 'win_logon_failure', action: 'failure', port: 3389, EventCode: 4625 },
   { index: 'auth', sourcetype: 'linux_secure', signature: 'ssh_auth_success', action: 'success', port: 22 },
-  { index: 'auth', sourcetype: 'wineventlog:security', signature: 'win_logon_success', action: 'success', port: 0 },
+  { index: 'auth', sourcetype: 'wineventlog:security', signature: 'win_logon_success', action: 'success', port: 0, EventCode: 4624 },
   { index: 'network', sourcetype: 'pan:traffic', signature: 'traffic_allow', action: 'allowed', port: 443 },
   { index: 'network', sourcetype: 'pan:traffic', signature: 'traffic_allow', action: 'allowed', port: 80 },
   { index: 'network', sourcetype: 'dns', signature: 'dns_query', action: 'allowed', port: 53 },
@@ -474,36 +528,47 @@ const NOISE = [
   { index: 'identity', sourcetype: 'idp:signin', signature: 'signin_success', action: 'success', port: 443 },
   { index: 'endpoint', sourcetype: 'edr:process', signature: 'process_start', action: 'allowed', port: 0 }
 ];
-const clock = minsAgo => { const t = (1440 + (615 - minsAgo)) % 1440; return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0'); };
+const clock = t => new Date(t * 1000).toISOString().slice(11, 19);
 
+// Events carry `_time` as epoch seconds (later = larger), as Splunk does, so
+// `bin _time span=10m` and before/after comparisons work. Fields with no value are
+// left off the event entirely.
 function buildEvents(rng, assets, alerts) {
   const events = [];
-  const push = e => events.push({ ...e, _time: e._time, time: clock(e._time) });
+  const push = e => {
+    const ev = { ...e, time: clock(e._time), src: e.src_ip, dest: e.dest_ip };
+    for (const k of Object.keys(ev)) if (ev[k] == null) delete ev[k];
+    events.push(ev);
+  };
   // Alert-linked events: the raw lines, structured and field-extracted.
   for (const a of alerts) {
-    const m = EV_MAP[a.archetype] || { index: 'misc', sourcetype: 'misc', dest_port: 0, signature: a.archetype, action: 'allowed' };
-    a.events.forEach((raw, i) => push({
-      _time: a.minutesAgo + i, _raw: raw, index: m.index, sourcetype: m.sourcetype,
-      host: a.asset.hostname, source: m.sourcetype, user: a.user,
-      src_ip: (raw.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/) || [])[1] || a.asset.ip,
-      dest_ip: a.asset.ip, dest_port: m.dest_port, action: m.action,
-      signature: m.signature, bytes: a.archetype === 'data-exfil' ? rng.int(200000, 5000000) : rng.int(120, 90000),
-      severity: a.severity, alert_id: a.id, technique: a.techniqueId
-    }));
+    const { outbound, ...m } = EV_MAP[a.archetype] || { index: 'misc', sourcetype: 'misc', dest_port: 0, signature: a.archetype, action: 'allowed' };
+    a.records.forEach(({ raw, ...fields }, i) => {
+      const ips = raw.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) || [];
+      const code = raw.match(/^Security (\d{4}):/);
+      const ev = {
+        _time: C.NOW - a.minutesAgo * 60 + i * 5, _raw: raw, ...m,
+        host: a.asset.hostname, user: a.user,
+        src_ip: outbound ? a.asset.ip : ips[0] || a.asset.ip,
+        dest_ip: outbound ? a.extIp : a.asset.ip,
+        EventCode: code ? Number(code[1]) : null, bytes: rng.int(120, 90000),
+        severity: a.severity, alert_id: a.id, technique: a.techniqueId, ...fields
+      };
+      push({ ...ev, source: ev.sourcetype });
+    });
   }
   // Background noise so stats / top / searches return realistic distributions.
   const noiseN = 180 + rng.int(0, 90);
   for (let i = 0; i < noiseN; i++) {
     const n = rng.pick(NOISE), asset = rng.pick(assets), user = `${rng.pick(C.FIRST)}.${rng.pick(C.LAST)}`;
-    const mins = rng.int(1, 720);
     push({
-      _time: mins, index: n.index, sourcetype: n.sourcetype, host: asset.hostname, source: n.sourcetype, user,
-      src_ip: `10.${rng.int(0, 7)}.${rng.int(1, 8)}.${rng.int(10, 240)}`, dest_ip: asset.ip, dest_port: n.port,
-      action: n.action, signature: n.signature, bytes: rng.int(80, 120000), severity: 'info', alert_id: null, technique: null,
-      _raw: `${n.sourcetype}: ${n.signature} user=${user} host=${asset.hostname} action=${n.action}`
+      _time: C.NOW - rng.int(60, 43200), index: n.index, sourcetype: n.sourcetype, host: asset.hostname, source: n.sourcetype, user,
+      src_ip: `10.${rng.int(0, 7)}.${rng.int(1, 8)}.${rng.int(10, 240)}`, dest_ip: asset.ip, dest_port: n.port, EventCode: n.EventCode,
+      action: n.action, signature: n.signature, bytes: rng.int(80, 120000), severity: 'info',
+      _raw: `${n.sourcetype}: ${n.signature}${n.EventCode ? ' EventCode=' + n.EventCode : ''} user=${user} host=${asset.hostname} action=${n.action}`
     });
   }
-  return events.sort((a, b) => a._time - b._time);
+  return events.sort((a, b) => b._time - a._time);          // newest first, as Splunk returns them
 }
 
 function generateEnvironment(seed = 1, opts = {}) {
@@ -564,8 +629,8 @@ __def("./spl", function(module, exports, require){
 // BlueShift — SPL (Search Processing Language): a Splunk-like, pipe-based query
 // engine over the event index. Pure and deterministic. Supports an implicit
 // `search` first stage plus a pipeline of commands:
-//   search  stats  where  eval  table/fields  rename  sort  head/tail
-//   top  rare  dedup
+//   search  stats  eventstats  streamstats  bin/bucket  where  eval
+//   table/fields  rename  sort  head/tail  top  rare  dedup
 // with the common functions (count, dc, sum, avg, min, max, values, list,
 // round, lower, upper, len, if, coalesce, like, match, isnull, isnotnull, ...).
 
@@ -573,6 +638,7 @@ __def("./spl", function(module, exports, require){
 const isNumeric = v => v !== '' && v != null && !isNaN(Number(v));
 const num = v => Number(v);
 const str = v => v == null ? '' : String(v);
+const present = v => v != null && v !== '';
 const wildcardToRe = (p, flags = 'i') => new RegExp('^' + str(p).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', flags);
 function splitTopLevel(s, sep) {               // split on sep outside quotes/parens
   const out = []; let depth = 0, q = null, cur = '';
@@ -602,7 +668,7 @@ function lexSearch(s) {
     if (two.includes(t2)) { toks.push({ t: 'op', v: t2 }); i += 2; continue; }
     if (c === '=' || c === '<' || c === '>') { toks.push({ t: 'op', v: c }); i++; continue; }
     let j = i, w = '';
-    while (j < s.length && !/[\s()"'=<>]/.test(s[j])) { w += s[j++]; }
+    while (j < s.length && !/[\s()"'=<>]/.test(s[j]) && s.slice(j, j + 2) !== '!=') { w += s[j++]; }
     i = j;
     const up = w.toUpperCase();
     if (up === 'AND' || up === 'OR' || up === 'NOT') toks.push({ t: up });
@@ -632,6 +698,15 @@ function parseSearch(expr) {
       const vt = peek() && (peek().t === 'word' || peek().t === 'phrase') ? eat() : { v: '' };
       return comparison(field, op, vt.v);
     }
+    // field IN (a, b, "c d") — list items may be separated by commas and/or spaces
+    if (tk.t === 'word' && toks[p + 1] && toks[p + 1].t === 'word' && /^in$/i.test(toks[p + 1].v) && toks[p + 2] && toks[p + 2].t === '(') {
+      const field = eat().v; eat(); eat();
+      const vals = [];
+      while (peek() && peek().t !== ')') { const x = eat(); if (x.t === 'phrase') vals.push(x.v); else if (x.t === 'word') vals.push(...x.v.split(',').filter(Boolean)); }
+      if (peek()) eat(); else throw new Error('IN list is missing its closing parenthesis');
+      const preds = vals.map(v => comparison(field, '=', v));
+      return ev => preds.some(f => f(ev));
+    }
     // bare term / phrase -> match against _raw (and any field value)
     const term = (tk.t === 'phrase' || tk.t === 'word') ? eat().v : (eat(), '');
     const re = /\*/.test(term) ? wildcardToRe('*' + term + '*') : null;
@@ -642,8 +717,8 @@ function parseSearch(expr) {
     const wild = /\*|\?/.test(value);
     const re = wild ? wildcardToRe(value) : null;
     return ev => {
-      const has = Object.prototype.hasOwnProperty.call(ev, field);
-      if (!has) return op === '!=' ? false : false;
+      // As in Splunk, a field with no value matches nothing: not field=* and not field!=x.
+      if (!Object.prototype.hasOwnProperty.call(ev, field) || !present(ev[field])) return false;
       const fv = ev[field];
       if (op === '=' || op === '=~') return re ? re.test(str(fv)) : (isNumeric(fv) && isNumeric(value) ? num(fv) === num(value) : str(fv).toLowerCase() === str(value).toLowerCase());
       if (op === '!=') return !(re ? re.test(str(fv)) : (isNumeric(fv) && isNumeric(value) ? num(fv) === num(value) : str(fv).toLowerCase() === str(value).toLowerCase()));
@@ -665,14 +740,15 @@ function lexExpr(s) {
   while (i < s.length) {
     const c = s[i];
     if (/\s/.test(c)) { i++; continue; }
-    if (c === '"' || c === "'") { let j = i + 1, v = ''; while (j < s.length && s[j] !== c) v += s[j++]; i = j + 1; toks.push({ t: 'str', v }); continue; }
+    // double quotes = string literal, single quotes = field name (as in Splunk eval)
+    if (c === '"' || c === "'") { let j = i + 1, v = ''; while (j < s.length && s[j] !== c) v += s[j++]; i = j + 1; toks.push({ t: c === '"' ? 'str' : 'id', v }); continue; }
     if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(s[i + 1]))) { let j = i, v = ''; while (j < s.length && /[0-9.]/.test(s[j])) v += s[j++]; i = j; toks.push({ t: 'num', v: Number(v) }); continue; }
     const t2 = s.slice(i, i + 2);
     if (two.includes(t2)) { toks.push({ t: 'op', v: t2 }); i += 2; continue; }
-    if ('+-*/.()<>=,'.includes(c)) { toks.push({ t: 'op', v: c }); i++; continue; }
+    if ('+-*/%.()<>=,'.includes(c)) { toks.push({ t: 'op', v: c }); i++; continue; }
     let j = i, w = '';
     while (j < s.length && /[A-Za-z0-9_]/.test(s[j])) w += s[j++];
-    if (j === i) { i++; continue; }
+    if (j === i) throw new Error('Unexpected character in expression: ' + c);
     i = j;
     const up = w.toUpperCase();
     if (up === 'AND' || up === 'OR' || up === 'NOT') toks.push({ t: 'op', v: up === 'AND' ? '&&' : up === 'OR' ? '||' : '!' });
@@ -689,7 +765,7 @@ function parseExpr(s) {
   function not() { if (isOp('!')) { eat(); return { op: '!', r: not() }; } return cmp(); }
   function cmp() { let l = add(); while (peek() && peek().t === 'op' && ['==', '!=', '<', '>', '<=', '>=', '='].includes(peek().v)) { const op = eat().v; const r = add(); l = { op: op === '=' ? '==' : op, l, r }; } return l; }
   function add() { let l = mul(); while (peek() && peek().t === 'op' && ['+', '-', '.'].includes(peek().v)) { const op = eat().v; const r = mul(); l = { op, l, r }; } return l; }
-  function mul() { let l = unary(); while (peek() && peek().t === 'op' && ['*', '/'].includes(peek().v)) { const op = eat().v; const r = unary(); l = { op, l, r }; } return l; }
+  function mul() { let l = unary(); while (peek() && peek().t === 'op' && ['*', '/', '%'].includes(peek().v)) { const op = eat().v; const r = unary(); l = { op, l, r }; } return l; }
   function unary() { if (isOp('-')) { eat(); return { op: 'neg', r: unary() }; } return primary(); }
   function primary() {
     const tk = peek();
@@ -699,13 +775,25 @@ function parseExpr(s) {
     if (isOp('(')) { eat(); const e = or(); if (isOp(')')) eat(); return e; }
     if (tk.t === 'id') {
       const name = eat().v;
-      if (isOp('(')) { eat(); const args = []; if (!isOp(')')) { args.push(or()); while (isOp(',')) { eat(); args.push(or()); } } if (isOp(')')) eat(); return { fn: name.toLowerCase(), args }; }
+      if (isOp('(')) { if (!FUNCTIONS.has(name.toLowerCase())) throw new Error('Unknown function: ' + name + '()'); eat(); const args = []; if (!isOp(')')) { args.push(or()); while (isOp(',')) { eat(); args.push(or()); } } if (isOp(')')) eat(); return { fn: name.toLowerCase(), args }; }
       return { field: name };
     }
     eat(); return { lit: null };
   }
-  return or();
+  const tree = or();
+  if (p < toks.length) throw new Error('Unexpected "' + toks[p].v + '" in expression: ' + s.trim());
+  return tree;
 }
+const FUNCTIONS = new Set(['lower', 'upper', 'len', 'round', 'abs', 'floor', 'ceil', 'ceiling', 'if', 'case', 'coalesce', 'null', 'tostring', 'tonumber', 'substr', 'isnull', 'isnotnull', 'like', 'match', 'cidrmatch', 'in', 'max', 'min']);
+const ipToInt = ip => { const o = str(ip).split('.').map(Number); return o.length === 4 && o.every(n => n >= 0 && n <= 255) ? ((o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]) >>> 0 : null; };
+function cidrMatch(cidr, ip) {
+  const [net, bits] = str(cidr).split('/'); const a = ipToInt(net), b = ipToInt(ip);
+  if (a == null || b == null) return false;
+  const size = 2 ** (32 - Number(bits == null ? 32 : bits));
+  return Math.floor(a / size) === Math.floor(b / size);
+}
+// eval/where string equality is case-sensitive in Splunk (unlike search terms).
+const sameValue = (a, b) => (isNumeric(a) && isNumeric(b)) ? num(a) === num(b) : str(a) === str(b);
 function evalExpr(ast, row) {
   if (ast == null) return null;
   if ('lit' in ast) return ast.lit;
@@ -716,18 +804,24 @@ function evalExpr(ast, row) {
     case '||': return truthy(L()) || truthy(R());
     case '&&': return truthy(L()) && truthy(R());
     case '!': return !truthy(R());
-    case 'neg': return -num(R());
-    case '+': { const a = L(), b = R(); return (isNumeric(a) && isNumeric(b)) ? num(a) + num(b) : str(a) + str(b); }
-    case '-': return num(L()) - num(R());
-    case '*': return num(L()) * num(R());
-    case '/': return num(L()) / num(R());
-    case '.': return str(L()) + str(R());
-    case '==': { const a = L(), b = R(); return (isNumeric(a) && isNumeric(b)) ? num(a) === num(b) : str(a).toLowerCase() === str(b).toLowerCase(); }
-    case '!=': { const a = L(), b = R(); return (isNumeric(a) && isNumeric(b)) ? num(a) !== num(b) : str(a).toLowerCase() !== str(b).toLowerCase(); }
-    case '<': return num(L()) < num(R());
-    case '>': return num(L()) > num(R());
-    case '<=': return num(L()) <= num(R());
-    case '>=': return num(L()) >= num(R());
+    case 'neg': { const r = R(); return r == null ? null : -num(r); }
+  }
+  // Anything compared or combined with null is null, so `where` drops the row.
+  const a = L(), b = R();
+  if (a == null || b == null) return null;
+  switch (ast.op) {
+    case '+': return (isNumeric(a) && isNumeric(b)) ? num(a) + num(b) : str(a) + str(b);
+    case '-': return num(a) - num(b);
+    case '*': return num(a) * num(b);
+    case '/': return num(b) === 0 ? null : num(a) / num(b);
+    case '%': return num(b) === 0 ? null : num(a) % num(b);
+    case '.': return str(a) + str(b);
+    case '==': return sameValue(a, b);
+    case '!=': return !sameValue(a, b);
+    case '<': return num(a) < num(b);
+    case '>': return num(a) > num(b);
+    case '<=': return num(a) <= num(b);
+    case '>=': return num(a) >= num(b);
   }
   return null;
 }
@@ -737,11 +831,15 @@ function callFn(name, a, row) {
     case 'lower': return str(a[0]).toLowerCase();
     case 'upper': return str(a[0]).toUpperCase();
     case 'len': return str(a[0]).length;
-    case 'round': return a[1] != null ? Number(num(a[0]).toFixed(num(a[1]))) : Math.round(num(a[0]));
+    case 'round': if (a[0] == null) return null; return a[1] != null ? Number(num(a[0]).toFixed(num(a[1]))) : Math.round(num(a[0]));
     case 'abs': return Math.abs(num(a[0]));
     case 'floor': return Math.floor(num(a[0]));
     case 'ceil': case 'ceiling': return Math.ceil(num(a[0]));
     case 'if': return truthy(a[0]) ? a[1] : a[2];
+    case 'case': { for (let i = 0; i + 1 < a.length; i += 2) if (truthy(a[i])) return a[i + 1]; return null; }
+    case 'null': return null;
+    case 'cidrmatch': return cidrMatch(a[0], a[1]);
+    case 'in': return a[0] != null && a.slice(1).some(v => v != null && sameValue(a[0], v));
     case 'coalesce': return a.find(x => x != null && x !== '') ?? null;
     case 'tostring': return str(a[0]);
     case 'tonumber': return isNumeric(a[0]) ? num(a[0]) : null;
@@ -757,47 +855,129 @@ function callFn(name, a, row) {
 }
 
 /* --------------------------- pipeline commands ---------------------------- */
+// Each aggregate takes the group's NON-NULL values of its field, so count(field)
+// counts only rows that have the field — plain `count` counts every row.
+const nums = v => v.filter(isNumeric).map(num);
+const round2 = n => Math.round(n * 100) / 100;
 const AGG = {
-  count: g => g.length,
-  dc: (g, f) => new Set(g.map(r => str(r[f])).filter(x => x !== '')).size,
-  distinct_count: (g, f) => AGG.dc(g, f),
-  sum: (g, f) => g.reduce((s, r) => s + (isNumeric(r[f]) ? num(r[f]) : 0), 0),
-  avg: (g, f) => { const n = g.filter(r => isNumeric(r[f])); return n.length ? Math.round((n.reduce((s, r) => s + num(r[f]), 0) / n.length) * 100) / 100 : 0; },
-  min: (g, f) => Math.min(...g.filter(r => isNumeric(r[f])).map(r => num(r[f]))),
-  max: (g, f) => Math.max(...g.filter(r => isNumeric(r[f])).map(r => num(r[f]))),
-  values: (g, f) => [...new Set(g.map(r => str(r[f])).filter(x => x !== ''))].sort().join(', '),
-  list: (g, f) => g.map(r => str(r[f])).filter(x => x !== '').join(', '),
-  first: (g, f) => g.length ? g[0][f] : null,
-  last: (g, f) => g.length ? g[g.length - 1][f] : null
+  count: v => v.length,
+  dc: v => new Set(v.map(str)).size,
+  sum: v => nums(v).reduce((s, x) => s + x, 0),
+  avg: v => { const n = nums(v); return n.length ? round2(n.reduce((s, x) => s + x, 0) / n.length) : null; },
+  stdev: v => { const n = nums(v); if (!n.length) return null; if (n.length === 1) return 0; const m = n.reduce((s, x) => s + x, 0) / n.length; return round2(Math.sqrt(n.reduce((s, x) => s + (x - m) ** 2, 0) / (n.length - 1))); },
+  median: v => { const n = nums(v).sort((a, b) => a - b); if (!n.length) return null; const h = n.length >> 1; return n.length % 2 ? n[h] : (n[h - 1] + n[h]) / 2; },
+  min: v => { const n = nums(v); return n.length ? n.reduce((a, b) => Math.min(a, b)) : null; },
+  max: v => { const n = nums(v); return n.length ? n.reduce((a, b) => Math.max(a, b)) : null; },
+  range: v => { const n = nums(v); return n.length ? AGG.max(n) - AGG.min(n) : null; },
+  values: v => [...new Set(v.map(str))].sort().join(', '),
+  list: v => v.map(str).join(', '),
+  first: v => v.length ? v[0] : null,
+  last: v => v.length ? v[v.length - 1] : null
 };
-function cmd_stats(state, arg) {
-  // arg: "<func[(field)] [as name]> ... [by f1,f2]"  (specs are space- or comma-separated)
-  let by = [];
-  const byM = arg.match(/\bby\b\s+(.+)$/i);
-  if (byM) { by = byM[1].split(/[\s,]+/).map(s => s.trim()).filter(Boolean); arg = arg.slice(0, byM.index); }
-  const tokens = (arg.replace(/,/g, ' ').match(/\w+\s*\([^)]*\)|\bas\b|[\w()]+/gi) || []).map(t => t.trim());
-  const specs = [];
-  for (let i = 0; i < tokens.length;) {
-    const s = tokens[i++]; let name = null;
-    if (tokens[i] && tokens[i].toLowerCase() === 'as' && tokens[i + 1]) { name = tokens[i + 1]; i += 2; }
-    const m = s.match(/^(\w+)\s*(?:\(\s*([^)]*)\s*\))?$/);
-    if (!m) continue;
-    const fn = m[1].toLowerCase(), field = m[2] ? m[2].trim() : null;
-    specs.push({ fn, field, name: name || (field ? fn + '(' + field + ')' : fn) });
+AGG.distinct_count = AGG.dc; AGG.mean = AGG.avg;
+
+// Parse "<func[(field | eval(expr))] [as name]> ... [by f1,f2]". Shared by stats,
+// eventstats and streamstats.
+function parseAggs(arg) {
+  const toks = []; let i = 0;
+  while (i < arg.length) {
+    if (/[\s,]/.test(arg[i])) { i++; continue; }
+    const w = /^[^\s,()]+/.exec(arg.slice(i));
+    if (!w) throw new Error('Could not parse aggregation near: ' + arg.slice(i));
+    i += w[0].length;
+    const gap = /^\s*\(/.exec(arg.slice(i));
+    if (!gap) { toks.push({ w: w[0] }); continue; }
+    i += gap[0].length; let depth = 1, q = null, inner = '';
+    while (i < arg.length && depth) {
+      const c = arg[i++];
+      if (q) { if (c === q) q = null; } else if (c === '"' || c === "'") q = c; else if (c === '(') depth++; else if (c === ')' && --depth === 0) break;
+      inner += c;
+    }
+    if (depth) throw new Error('Missing closing parenthesis in ' + w[0] + '(');
+    toks.push({ w: w[0], inner: inner.trim() });
   }
+  const at = toks.findIndex(t => t.inner == null && /^by$/i.test(t.w));
+  const by = at < 0 ? [] : toks.slice(at + 1).map(t => t.w);
+  const head = at < 0 ? toks : toks.slice(0, at), specs = [];
+  for (let k = 0; k < head.length; k++) {
+    const t = head[k], fn = t.w.toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(AGG, fn)) throw new Error('Unknown stats function: ' + t.w);
+    if (!t.inner && fn !== 'count') throw new Error(fn + ' needs a field, e.g. ' + fn + '(user)');
+    let name = t.inner ? fn + '(' + t.inner + ')' : fn;
+    if (head[k + 1] && /^as$/i.test(head[k + 1].w) && head[k + 2]) { name = head[k + 2].w.replace(/^"|"$/g, ''); k += 2; }
+    const ev = t.inner && /^eval\s*\((.*)\)$/is.exec(t.inner);
+    const ast = ev ? parseExpr(ev[1]) : null;
+    const get = !t.inner ? null : !ast ? r => r[t.inner] : fn === 'count' ? r => truthy(evalExpr(ast, r)) ? 1 : null : r => evalExpr(ast, r);
+    specs.push({ name, run: rows => AGG[fn](get ? rows.map(get).filter(present) : rows) });
+  }
+  if (!specs.length) throw new Error('No aggregation given, e.g. stats count by user');
+  return { specs, by };
+}
+// Rows missing any by-field belong to no group (Splunk drops them from stats).
+const groupKey = (r, by) => by.every(f => present(r[f])) ? by.map(f => str(r[f])).join('\u0001') : null;
+function groupRows(rows, by) {
   const groups = new Map();
-  for (const r of state.rows) { const key = by.map(f => str(r[f])).join('\u0001'); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(r); }
-  const rows = [];
-  for (const [key, g] of groups) {
-    const row = {}; const parts = key.split('\u0001'); by.forEach((f, i) => row[f] = parts[i]);
-    for (const sp of specs) { const fn = AGG[sp.fn]; row[sp.name] = fn ? fn(g, sp.field) : null; }
-    rows.push(row);
-  }
+  for (const r of rows) { const k = groupKey(r, by); if (k == null) continue; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+  return groups;
+}
+const addColumns = (cols, names) => [...cols, ...names.filter(n => !cols.includes(n))];
+function cmd_stats(state, arg) {
+  const { specs, by } = parseAggs(arg);
+  const groups = groupRows(state.rows, by);
+  if (!by.length && !groups.size) groups.set('', []);
+  const rows = [...groups.values()].map(g => {
+    const row = {};
+    for (const f of by) row[f] = g[0][f];
+    for (const sp of specs) row[sp.name] = sp.run(g);
+    return row;
+  });
   return { rows, columns: [...by, ...specs.map(s => s.name)] };
+}
+// Like stats, but keeps every row and adds the group's totals to it.
+function cmd_eventstats(state, arg) {
+  const { specs, by } = parseAggs(arg);
+  const totals = new Map([...groupRows(state.rows, by)].map(([k, g]) => [k, Object.fromEntries(specs.map(s => [s.name, s.run(g)]))]));
+  return { rows: state.rows.map(r => ({ ...r, ...(totals.get(groupKey(r, by)) || {}) })), columns: addColumns(state.columns, specs.map(s => s.name)) };
+}
+// Running totals in row order. Options: window=N, time_window=10m, current=f.
+// Sort by _time first: `sort 0 _time`.
+function cmd_streamstats(state, arg) {
+  const opt = {};
+  arg = arg.replace(/\b(window|time_window|current)\s*=\s*(\S+)/gi, (m, k, v) => { opt[k.toLowerCase()] = v; return ' '; });
+  const current = !/^(f|false|0)$/i.test(opt.current || 't');
+  const win = Number(opt.window) || 0, span = opt.time_window ? parseSpan(opt.time_window) : 0;
+  const { specs, by } = parseAggs(arg), seen = new Map();
+  const rows = state.rows.map(r => {
+    const k = groupKey(r, by); if (k == null) return { ...r };
+    if (!seen.has(k)) seen.set(k, []);
+    const hist = seen.get(k);
+    if (current) hist.push(r);
+    while (span && hist.length && Math.abs(num(r._time) - num(hist[0]._time)) > span) hist.shift();
+    while (win && hist.length > win) hist.shift();
+    const out = { ...r };
+    for (const s of specs) out[s.name] = s.run(hist);
+    if (!current) hist.push(r);
+    return out;
+  });
+  return { rows, columns: addColumns(state.columns, specs.map(s => s.name)) };
+}
+function parseSpan(v) {
+  const m = /^(\d+(?:\.\d+)?)(s|sec|m|min|h|hr|d|day)?$/i.exec(str(v));
+  if (!m || !Number(m[1])) throw new Error('Could not read the time span "' + v + '" (try 30s, 10m, 1h, 1d)');
+  return Number(m[1]) * { s: 1, m: 60, h: 3600, d: 86400 }[(m[2] || 's')[0].toLowerCase()];
+}
+// bin _time span=10m [as bucket] — round a number down to the start of its bucket.
+function cmd_bin(state, arg) {
+  let span = null;
+  const rest = arg.replace(/\bspan\s*=\s*(\S+)/i, (m, v) => { span = parseSpan(v); return ' '; }).trim();
+  const m = /^(\w+)(?:\s+as\s+(\w+))?$/i.exec(rest);
+  if (!span || !m) throw new Error('bin needs a field and a span, e.g. bin _time span=10m');
+  const from = m[1], to = m[2] || from;
+  return { rows: state.rows.map(r => isNumeric(r[from]) ? { ...r, [to]: Math.floor(num(r[from]) / span) * span } : r), columns: addColumns(state.columns, [to]) };
 }
 function cmd_where(state, arg) { const ast = parseExpr(arg); return { rows: state.rows.filter(r => truthy(evalExpr(ast, r))), columns: state.columns }; }
 function cmd_eval(state, arg) {
-  const eq = firstTopLevelEq(arg); if (eq < 0) return state;
+  const eq = firstTopLevelEq(arg); if (eq < 0) throw new Error('eval needs name=expression');
   const name = arg.slice(0, eq).trim(), ast = parseExpr(arg.slice(eq + 1));
   const rows = state.rows.map(r => ({ ...r, [name]: evalExpr(ast, r) }));
   const columns = state.columns.includes(name) ? state.columns : [...state.columns, name];
@@ -820,7 +1000,7 @@ function cmd_rename(state, arg) {
 function cmd_sort(state, arg) {
   let limit = 0; arg = arg.trim();
   const lm = arg.match(/^(\d+)\s+(.+)/); if (lm) { limit = Number(lm[1]); arg = lm[2]; }
-  const keys = arg.split(',').map(s => s.trim()).filter(Boolean).map(s => { let dir = 1; if (s[0] === '-') { dir = -1; s = s.slice(1); } else if (s[0] === '+') s = s.slice(1); return { f: s.trim(), dir }; });
+  const keys = arg.replace(/([+-])\s+/g, '$1').split(/[\s,]+/).filter(Boolean).map(s => { let dir = 1; if (s[0] === '-') { dir = -1; s = s.slice(1); } else if (s[0] === '+') s = s.slice(1); return { f: s.trim(), dir }; });
   const rows = state.rows.slice().sort((a, b) => {
     for (const k of keys) { const av = a[k.f], bv = b[k.f]; let c; if (isNumeric(av) && isNumeric(bv)) c = num(av) - num(bv); else c = str(av).localeCompare(str(bv)); if (c) return c * k.dir; }
     return 0;
@@ -833,20 +1013,22 @@ function cmd_topRare(state, arg, rare) {
   let by = []; const byM = arg.match(/\bby\b\s+(.+)$/i); if (byM) { by = byM[1].split(',').map(s => s.trim()); arg = arg.slice(0, byM.index).trim(); }
   const field = arg.trim();
   const groups = new Map();
-  for (const r of state.rows) { const key = [str(r[field]), ...by.map(f => str(r[f]))].join('\u0001'); groups.set(key, (groups.get(key) || 0) + 1); }
-  const total = state.rows.length || 1;
+  for (const r of state.rows) { if (!present(r[field]) || by.some(f => !present(r[f]))) continue; const key = [str(r[field]), ...by.map(f => str(r[f]))].join('\u0001'); groups.set(key, (groups.get(key) || 0) + 1); }
+  const total = [...groups.values()].reduce((s, n) => s + n, 0) || 1;
   let rows = [...groups].map(([key, count]) => { const parts = key.split('\u0001'); const row = { [field]: parts[0] }; by.forEach((f, i) => row[f] = parts[i + 1]); row.count = count; row.percent = Math.round((count / total) * 1000) / 10; return row; });
   rows.sort((a, b) => rare ? a.count - b.count : b.count - a.count);
   return { rows: rows.slice(0, n), columns: [field, ...by, 'count', 'percent'] };
 }
 function cmd_dedup(state, arg) {
   const fields = arg.split(/[\s,]+/).map(s => s.trim()).filter(Boolean); const seen = new Set(); const rows = [];
-  for (const r of state.rows) { const key = fields.map(f => str(r[f])).join('\u0001'); if (!seen.has(key)) { seen.add(key); rows.push(r); } }
+  for (const r of state.rows) { const key = groupKey(r, fields); if (key != null && !seen.has(key)) { seen.add(key); rows.push(r); } }
   return { rows, columns: state.columns };
 }
 
 const COMMANDS = {
-  stats: cmd_stats, where: cmd_where, eval: cmd_eval,
+  search: (s, a) => ({ rows: s.rows.filter(parseSearch(a)), columns: s.columns }),
+  stats: cmd_stats, eventstats: cmd_eventstats, streamstats: cmd_streamstats, bin: cmd_bin, bucket: cmd_bin,
+  where: cmd_where, eval: cmd_eval,
   table: (s, a) => cmd_fields(s, a, true), fields: (s, a) => cmd_fields(s, a, false),
   rename: cmd_rename, sort: cmd_sort,
   head: (s, a) => ({ rows: s.rows.slice(0, Number(a.trim()) || 10), columns: s.columns }),
@@ -869,10 +1051,10 @@ function runSpl(events, query) {
     const pred = first ? parseSearch(first) : () => true;
     let state = { rows: events.filter(pred), columns: DEFAULT_COLUMNS, type: 'events' };
     for (let k = 1; k < stages.length; k++) {
-      const st = stages[k]; if (!st) continue; const sp = st.indexOf(' ');
+      const st = stages[k]; if (!st) continue; const sp = st.search(/\s/);
       const name = (sp < 0 ? st : st.slice(0, sp)).toLowerCase();
       const arg = sp < 0 ? '' : st.slice(sp + 1).trim();
-      const fn = COMMANDS[name];
+      const fn = Object.prototype.hasOwnProperty.call(COMMANDS, name) ? COMMANDS[name] : null;
       if (!fn) return { ok: false, error: 'Unknown command: ' + name, rows: [], columns: [] };
       const next = fn(state, arg);
       state = { rows: next.rows, columns: next.columns, type: ['stats', 'top', 'rare', 'table', 'rename'].includes(name) ? 'table' : (name === 'fields' ? 'table' : state.type) };
@@ -886,6 +1068,244 @@ function runSpl(events, query) {
 module.exports = { runSpl, parseSearch, parseExpr, evalExpr, DEFAULT_COLUMNS };
 
 });
+__def("./lab", function(module, exports, require){
+// BlueShift — detection lab. Each scenario generates UNLABELLED logs in which an
+// attack is hidden among lookalikes; the learner writes an SPL rule and it is
+// scored on what it caught, what it missed and what it flagged wrongly.
+// Pure and deterministic. A rule is also scored on datasets the learner has not
+// seen, so a rule that hard-codes an IP or is tuned to one dataset fails.
+const { makeRng } = require('./rng');
+const { runSpl } = require('./spl');
+const C = require('./catalog');
+
+const HOUR = 3600, SHIFT = 8 * HOUR, START = C.NOW - SHIFT;
+const UNSEEN = 5;                                     // extra datasets used for scoring
+
+// Collects events and writes a key=value _raw line for each.
+function recorder(base) {
+  const events = [];
+  const add = (t, fields) => {
+    const e = { _time: Math.round(t), ...base, ...fields };
+    e._raw = Object.entries(e).filter(([k]) => k !== '_time').map(([k, v]) => `${k}=${/\s/.test(v) ? '"' + v + '"' : v}`).join(' ');
+    events.push(e);
+  };
+  return { events, add };
+}
+const people = (rng, n) => { const s = new Set(); while (s.size < n) s.add(`${rng.pick(C.FIRST)}.${rng.pick(C.LAST)}`); return [...s]; };
+// Documentation address ranges (RFC 5737), so no real host is ever named.
+const outsideIps = (rng, n) => rng.sample(Array.from({ length: 200 }, (_, i) => i + 20), n).map(x => `${rng.pick(['203.0.113', '198.51.100'])}.${x}`);
+const deskIp = i => `10.20.1.${10 + i}`;
+
+const SCENARIOS = [
+  {
+    id: 'brute-force', level: 1, title: 'Brute force that worked', technique: 'T1110 Brute Force', entity: 'src',
+    brief: 'Find each source address that failed to log on to an account many times and then got in to that same account within about 10 minutes.',
+    fields: [['index', 'wineventlog'], ['EventCode', '4624 = success, 4625 = failure'], ['user', 'account being logged on to'], ['src', 'source address'], ['host', 'server']],
+    starter: 'index=wineventlog EventCode=4625\n| stats count as failures by src user\n| sort -failures',
+    hints: [
+      'Look at the noisiest sources first. Some fail all day and never succeed. Which condition would leave them out?',
+      'Fixed buckets from bin can cut one attack in half. streamstats with time_window looks back from each event instead.',
+      'Sort oldest first, mark failures with eval, keep a 10-minute running count by src and user, then keep only the successes with a high count.'
+    ],
+    reference: 'index=wineventlog EventCode IN (4624,4625)\n| eval fail=if(EventCode=4625,1,null())\n| sort 0 _time\n| streamstats time_window=10m count(fail) as failures by src user\n| where EventCode=4624 AND failures>=10\n| table _time src user failures',
+    splunk: 'Field names match the Splunk Add-on for Microsoft Windows as far as I know; check src and user on a raw event first. Attackers who go slower than your window are missed by design.',
+    generate(rng) {
+      const { events, add } = recorder({ index: 'wineventlog', sourcetype: 'XmlWinEventLog' }), bad = {}, ok = {};
+      const logon = (t, good, user, src, type = 3) => add(t, { EventCode: good ? 4624 : 4625, user, src, host: 'SRV-' + rng.int(1, 6), Logon_Type: type });
+      const users = people(rng, 40);
+      users.forEach((u, i) => {
+        for (let k = rng.int(3, 7); k--;) {
+          const t = START + rng.int(300, SHIFT - 60);
+          if (rng.chance(0.3)) { const f = rng.int(1, 4); for (let j = f; j; j--) logon(t - j * 12, false, u, deskIp(i)); ok[deskIp(i)] = 'a person who mistyped a password a few times'; }
+          logon(t, true, u, deskIp(i));
+        }
+      });
+      for (let t = START + 30; t < C.NOW; t += 120) logon(t, false, 'svc_backup', '10.20.9.5');
+      ok['10.20.9.5'] = 'a backup job retrying an expired password; it never gets in';
+      const fix = START + rng.int(1, 3) * HOUR;
+      for (let i = 0; i < 25; i++) logon(fix + i * 10, false, 'svc_report', '10.20.9.6');
+      logon(fix + 90 * 60, true, 'svc_report', '10.20.9.6');
+      ok['10.20.9.6'] = 'a service account whose password was corrected 90 minutes later';
+      users.slice(0, 14).forEach((u, i) => { const t = START + 5 * HOUR + i * 35; logon(t, false, u, '10.20.8.5', 10); logon(t + 10, false, u, '10.20.8.5', 10); logon(t + 25, true, u, '10.20.8.5', 10); });
+      ok['10.20.8.5'] = 'a shared jump host where many people each mistype once or twice';
+      const srcs = [...outsideIps(rng, 2), `10.20.7.${rng.int(20, 200)}`];
+      srcs.forEach((src, n) => {
+        const u = rng.pick(users), fails = n ? rng.int(14, 30) : rng.int(12, 16), gap = n ? 14 : 20;
+        // The first attack always straddles a 10-minute clock boundary.
+        const mid = n ? START + rng.int(HOUR, SHIFT - HOUR) : Math.floor((START + rng.int(HOUR, SHIFT - HOUR)) / 600) * 600;
+        for (let i = 0; i < fails; i++) logon(mid + (i - fails / 2) * gap, false, u, src);
+        logon(mid + (fails / 2) * gap + 5, true, u, src);
+        bad[src] = `${fails} failures for ${u}, then a successful logon`;
+      });
+      return { events, bad, ok };
+    }
+  },
+  {
+    id: 'password-spray', level: 1, title: 'Password spraying', technique: 'T1110.003 Password Spraying', entity: 'src',
+    brief: 'Find each source address that tried a password against many different accounts in a short time. Each account sees only one or two failures, so per-user thresholds stay quiet.',
+    fields: [['index', 'wineventlog'], ['EventCode', '4624 = success, 4625 = failure'], ['user', 'account being logged on to'], ['src', 'source address'], ['host', 'server']],
+    starter: 'index=wineventlog EventCode=4625\n| stats count by user\n| sort -count',
+    hints: [
+      'Counting failures per user hides this attack. What could you count per source instead?',
+      'dc(user) counts different users. Over the whole day, a shared VPN address also reaches a high number.',
+      'Add a time bucket: bin _time span=30m, then dc(user) by _time and src.'
+    ],
+    reference: 'index=wineventlog EventCode=4625\n| bin _time span=30m\n| stats dc(user) as users count by _time src\n| where users>=8\n| sort -users',
+    splunk: 'Set the threshold from your own baseline: NAT gateways, VPN pools and jump hosts put many users behind one address.',
+    generate(rng) {
+      const { events, add } = recorder({ index: 'wineventlog', sourcetype: 'XmlWinEventLog' }), bad = {}, ok = {};
+      const logon = (t, good, user, src) => add(t, { EventCode: good ? 4624 : 4625, user, src, host: 'SRV-' + rng.int(1, 6), Logon_Type: 3 });
+      const users = people(rng, 60);
+      users.forEach((u, i) => { for (let k = rng.int(2, 5); k--;) { const t = START + rng.int(300, SHIFT - 60); if (rng.chance(0.25)) { logon(t - 15, false, u, deskIp(i)); ok[deskIp(i)] = 'one person mistyping their own password'; } logon(t, true, u, deskIp(i)); } });
+      for (let t = START + 30; t < C.NOW; t += 90) logon(t, false, 'svc_backup', '10.20.9.5');
+      ok['10.20.9.5'] = 'a backup job retrying one expired password';
+      rng.sample(users, 15).forEach((u, i) => { const t = START + 600 + i * 1900; logon(t, false, u, '10.20.8.9'); logon(t + 20, true, u, '10.20.8.9'); });
+      ok['10.20.8.9'] = 'the VPN gateway: 15 people with a typo each, spread over the day';
+      rng.sample(users, 5).forEach((u, i) => { const t = START + 2 * HOUR + i * 200; logon(t, false, u, '10.20.8.5'); logon(t + 15, true, u, '10.20.8.5'); });
+      ok['10.20.8.5'] = 'a shared jump host with five people mistyping after a break';
+      outsideIps(rng, rng.int(1, 2)).forEach(src => {
+        const targets = rng.sample(users, rng.int(20, 35)), t0 = START + rng.int(HOUR, SHIFT - HOUR), gap = rng.int(15, 30);
+        targets.forEach((u, i) => logon(t0 + i * gap, false, u, src));
+        if (rng.chance(0.5)) logon(t0 + targets.length * gap, true, rng.pick(targets), src);
+        bad[src] = `${targets.length} different accounts tried, one failure each`;
+      });
+      return { events, bad, ok };
+    }
+  },
+  {
+    id: 'office-powershell', level: 2, title: 'Office document starts PowerShell', technique: 'T1059.001 PowerShell', entity: 'host',
+    brief: 'Find each host where a Microsoft Office program started PowerShell. This often means a malicious document ran code.',
+    fields: [['index', 'sysmon'], ['EventCode', '1 = process created'], ['host', 'computer'], ['user', 'account'], ['Image', 'the new process'], ['ParentImage', 'the process that started it'], ['CommandLine', 'full command']],
+    starter: 'index=sysmon EventCode=1 CommandLine="*-enc*"\n| table _time host user ParentImage CommandLine',
+    hints: [
+      'The starter finds encoded commands. Compare ParentImage across the results: are they all suspicious?',
+      'PowerShell accepts shortened switches such as -e, so matching on -enc also misses some. Which field is harder for the attacker to vary?',
+      'Match Image="*powershell.exe" and ParentImage against a list of Office programs with IN (...).'
+    ],
+    reference: 'index=sysmon EventCode=1 Image="*powershell.exe" ParentImage IN ("*winword.exe","*excel.exe","*outlook.exe")\n| table _time host user ParentImage CommandLine',
+    splunk: 'These are Sysmon Event ID 1 field names. Other ways in remain: pwsh.exe, cmd.exe in between, or other Office programs.',
+    generate(rng) {
+      const { events, add } = recorder({ index: 'sysmon', sourcetype: 'XmlWinEventLog:Microsoft-Windows-Sysmon/Operational', EventCode: 1 }), bad = {}, ok = {};
+      const PS = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', OFFICE = 'C:\\Program Files\\Microsoft Office\\root\\Office16\\';
+      const hosts = rng.shuffle(Array.from({ length: 40 }, (_, i) => 'WS-' + String(i + 1).padStart(2, '0'))), users = people(rng, 40);
+      const blob = () => Array.from({ length: 24 }, () => rng.pick('ABCDEFGHJKLMNPQRSTUVWXYZ23456789'.split(''))).join('') + '...';
+      const run = (i, Image, ParentImage, CommandLine, t = START + rng.int(60, SHIFT - 60)) => add(t, { host: hosts[i], user: users[i], Image, ParentImage, CommandLine });
+      for (let i = 0; i < 40; i++) for (let k = rng.int(4, 9); k--;) { const app = rng.pick(['chrome.exe', 'Teams.exe', 'notepad.exe', 'WINWORD.EXE', 'EXCEL.EXE']); run(i, 'C:\\Program Files\\' + app, 'C:\\Windows\\explorer.exe', app); }
+      for (let i = 0; i < 8; i++) { run(i, PS, 'C:\\Windows\\CCM\\CcmExec.exe', 'powershell.exe -NoProfile -EncodedCommand ' + blob()); ok[hosts[i]] = 'ConfigMgr deploying software with an encoded command'; }
+      for (let i = 8; i < 12; i++) { run(i, PS, 'C:\\Windows\\explorer.exe', 'powershell.exe -File C:\\Scripts\\inventory.ps1'); ok[hosts[i]] = 'an administrator running a script by hand'; }
+      for (let i = 12; i < 15; i++) { run(i, PS, 'C:\\Program Files\\Microsoft VS Code\\Code.exe', 'powershell.exe -enc ' + blob()); ok[hosts[i]] = 'a developer\'s code editor starting a terminal'; }
+      for (let i = 15; i < 21; i++) { run(i, 'C:\\Windows\\splwow64.exe', OFFICE + 'WINWORD.EXE', 'splwow64.exe 8192'); ok[hosts[i]] = 'Word starting its normal printing helper'; }
+      const n = rng.int(2, 3);
+      for (let k = 0; k < n; k++) {
+        const i = 25 + k, app = ['WINWORD.EXE', 'EXCEL.EXE', 'OUTLOOK.EXE'][(k + rng.int(0, 2)) % 3];
+        run(i, PS, OFFICE + app, `powershell.exe -nop -w hidden ${k ? '-enc' : '-e'} ${blob()}`);
+        bad[hosts[i]] = `${app} started a hidden PowerShell window`;
+      }
+      return { events, bad, ok };
+    }
+  },
+  {
+    id: 'new-admin', level: 2, title: 'New account made administrator', technique: 'T1136.001 Local Account', entity: 'user',
+    brief: 'Find each account that was created and then added to the Administrators group within 10 minutes. Real administrators usually follow a slower, ticketed process.',
+    fields: [['index', 'wineventlog'], ['EventCode', '4720 = account created, 4732 = added to a local group'], ['user', 'the account created or added'], ['src_user', 'who did it'], ['Group_Name', 'group, on 4732 only'], ['host', 'computer']],
+    starter: 'index=wineventlog EventCode=4720\n| table _time user src_user host',
+    hints: [
+      'One event is not enough. You need both 4720 and 4732 for the same user.',
+      'dc(EventCode) by user shows who has both. New starters are also added to ordinary groups, so filter on Group_Name.',
+      'range(_time) gives the seconds between first and last event. Use it to exclude slow, approved promotions.'
+    ],
+    reference: 'index=wineventlog (EventCode=4720 OR (EventCode=4732 Group_Name="Administrators"))\n| stats dc(EventCode) as steps range(_time) as seconds values(src_user) as created_by by user host\n| where steps=2 AND seconds<=600',
+    splunk: 'Real 4732 events often identify the member by SID rather than name, so you may need a lookup to join the two. Domain groups use other event codes, such as 4728.',
+    generate(rng) {
+      const { events, add } = recorder({ index: 'wineventlog', sourcetype: 'XmlWinEventLog' }), bad = {}, ok = {};
+      const names = people(rng, 30), admins = ['it.admin1', 'it.admin2'];
+      const made = (t, user, by, host) => add(t, { EventCode: 4720, user, src_user: by, host });
+      const joined = (t, user, by, host, Group_Name) => add(t, { EventCode: 4732, user, src_user: by, host, Group_Name });
+      const at = () => START + rng.int(600, 2 * HOUR), host = () => 'SRV-' + rng.int(1, 6);
+      names.slice(0, 8).forEach(u => { const t = at(), h = host(); made(t, u, 'svc_onboarding', h); joined(t + 20, u, 'svc_onboarding', h, 'Remote Desktop Users'); ok[u] = 'a new starter given ordinary remote access'; });
+      names.slice(8, 13).forEach(u => { made(at(), u, rng.pick(admins), host()); ok[u] = 'a new account with no extra rights'; });
+      names.slice(13, 17).forEach(u => { joined(at(), u, rng.pick(admins), host(), 'Administrators'); ok[u] = 'an existing account promoted; not newly created'; });
+      names.slice(17, 20).forEach(u => { const t = at(), h = host(); made(t, u, admins[0], h); joined(t + rng.int(2, 5) * HOUR, u, admins[1], h, 'Administrators'); ok[u] = 'a new IT hire promoted hours later after approval'; });
+      rng.sample(['svc_update', 'helpdesk2', 'sysmaint', 'backup_adm'], rng.int(1, 2)).forEach(u => {
+        const t = START + rng.int(3 * HOUR, SHIFT - HOUR), h = host(), by = names[20 + rng.int(0, 5)], wait = rng.int(15, 400);
+        made(t, u, by, h); joined(t + wait, u, by, h, 'Administrators'); bad[u] = `created by ${by} and made administrator ${wait} seconds later`;
+      });
+      return { events, bad, ok };
+    }
+  },
+  {
+    id: 'beaconing', level: 3, title: 'Beaconing to a command server', technique: 'T1071.001 Web Protocols', entity: 'dest',
+    brief: 'Find each destination that one computer contacts again and again at near-regular intervals. Software updaters also do this, but from every computer.',
+    fields: [['index', 'proxy'], ['src', 'computer address'], ['dest', 'website contacted'], ['bytes_out', 'bytes sent'], ['action', 'allowed']],
+    starter: 'index=proxy\n| stats count dc(src) as hosts by dest\n| sort -count',
+    hints: [
+      'Count alone finds popular sites. Regular timing is the clue, so you need the gap between requests.',
+      'streamstats window=1 current=f last(_time) as prev by src dest gives the previous request. Subtract to get the gap.',
+      'Compare stdev(gap) with avg(gap): a low ratio means regular. Then use eventstats dc(src) by dest to drop sites that everyone contacts.'
+    ],
+    reference: 'index=proxy\n| eventstats dc(src) as hosts by dest\n| sort 0 _time\n| streamstats window=1 current=f last(_time) as prev by src dest\n| eval gap=_time-prev\n| stats count avg(gap) as avg_gap stdev(gap) as jitter max(hosts) as hosts by src dest\n| where hosts<=2 AND count>=20 AND jitter/avg_gap<0.3',
+    splunk: 'This is heavy on real proxy volumes: limit the time range or use a summary. Monitoring agents installed on one machine also look like this and need an allow list.',
+    generate(rng) {
+      const { events, add } = recorder({ index: 'proxy', sourcetype: 'proxy' }), bad = {}, ok = {};
+      const hit = (t, src, dest, lo = 300, hi = 9000) => { if (t >= START && t < C.NOW) add(t, { src, dest, bytes_out: rng.int(lo, hi), action: 'allowed' }); };
+      const sites = ['news', 'mail', 'docs', 'maps', 'shop', 'wiki', 'forum', 'travel', 'bank', 'weather', 'recipes', 'sports'].map(x => `www.${x}.example`);
+      for (let i = 0; i < 22; i++) {
+        for (let k = rng.int(25, 45); k--;) hit(START + rng.int(0, SHIFT - 1), deskIp(i), rng.pick(sites));
+        for (let t = START + rng.int(0, 600); t < C.NOW; t += 600 + rng.int(-5, 5)) hit(t, deskIp(i), 'updates.vendor.example', 400, 450);
+      }
+      ok['updates.vendor.example'] = 'the software updater, contacted by every computer';
+      sites.forEach(s => { ok[s] = 'ordinary browsing with irregular timing'; });
+      for (let b = 0; b < 12; b++) { const t = START + rng.int(0, SHIFT - 900); for (let k = 0; k < 10; k++) hit(t + rng.int(0, 600), deskIp(3), 'video.stream.example', 300, 900); }
+      ok['video.stream.example'] = 'one person watching videos: frequent, but in bursts';
+      for (let t = START + 900; t < C.NOW; t += HOUR) hit(t, deskIp(5), 'backup.partner.example', 50000, 90000);
+      ok['backup.partner.example'] = 'an hourly backup: regular, but only eight requests';
+      rng.sample(['cdn-sync.example', 'static-edge.example', 'img-relay.example', 'api-metrics.example'], rng.int(1, 2)).forEach((dest, n) => {
+        const every = rng.int(60, 180), src = deskIp(rng.int(8, 21)), wobble = Math.round(every * 0.15);
+        for (let t = START + rng.int(HOUR, 3 * HOUR); t < C.NOW; t += every + rng.int(-wobble, wobble)) hit(t, src, dest, 200, 260);
+        bad[dest] = `${src} called it about every ${every} seconds for hours`;
+      });
+      return { events, bad, ok };
+    }
+  }
+];
+
+const getScenario = id => { const s = SCENARIOS.find(x => x.id === id); if (!s) throw new Error('no such scenario: ' + id); return s; };
+function generateLab(id, seed = 1) {
+  const d = getScenario(id).generate(makeRng(seed * 7919 + 17));
+  d.events.sort((a, b) => b._time - a._time);
+  return { id, seed, ...d };
+}
+
+// Score a rule on the visible dataset plus UNSEEN others. Every distinct value of
+// the scenario's entity field in the results counts as one alert.
+function scoreRule(id, query, seed = 1) {
+  const sc = getScenario(id), sets = [];
+  for (let k = 0; k <= UNSEEN; k++) {
+    const d = generateLab(id, k ? seed + 100000 * k : seed), r = runSpl(d.events, query);
+    if (!r.ok) return { ok: false, error: r.error };
+    const visible = r.columns.includes(sc.entity) || r.type === 'events';
+    if (r.rows.length && !visible) return { ok: false, error: `Your results need a "${sc.entity}" column, so the lab can tell what you flagged.` };
+    const flagged = [...new Set(r.rows.map(x => x[sc.entity]).filter(v => v != null && v !== '').map(String))];
+    const has = (o, v) => Object.prototype.hasOwnProperty.call(o, v);
+    sets.push({
+      caught: flagged.filter(v => has(d.bad, v)).map(v => ({ value: v, why: d.bad[v] })),
+      missed: Object.keys(d.bad).filter(v => !flagged.includes(v)).map(v => ({ value: v, why: d.bad[v] })),
+      falseAlarms: flagged.filter(v => !has(d.bad, v)).map(v => ({ value: v, why: d.ok[v] || 'normal activity' }))
+    });
+  }
+  const total = key => sets.reduce((s, x) => s + x[key].length, 0);
+  const caught = total('caught'), missed = total('missed'), falseAlarms = total('falseAlarms');
+  return {
+    ok: true, entity: sc.entity, shown: sets[0], caught, missed, falseAlarms, datasets: sets.length,
+    recall: Math.round(100 * caught / (caught + missed)),
+    precision: caught + falseAlarms ? Math.round(100 * caught / (caught + falseAlarms)) : null,
+    passed: missed === 0 && falseAlarms === 0
+  };
+}
+
+module.exports = { SCENARIOS, UNSEEN, getScenario, generateLab, scoreRule };
+
+});
 __def("./ui", function(module, exports, require){
 // BlueShift — application UI (vanilla JS, no framework). The platform shell plus
 // the SIEM analyst console. State lives in memory and the view is re-rendered on
@@ -893,6 +1313,7 @@ __def("./ui", function(module, exports, require){
 // presentation layer over tested logic.
 const Model = require('./model');
 const Spl = require('./spl');
+const Lab = require('./lab');
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -910,13 +1331,17 @@ const EXAMPLES = [
   'signature=c2_beacon OR signature=large_outbound_transfer | table time host dest_ip bytes signature',
   'index=auth | top 5 user',
   'index=dlp | eval mb = round(bytes/1048576, 1) | sort -mb | table time host mb dest_ip',
-  'index=network | stats count by action signature | sort -count',
+  'EventCode IN (4624,4625) | stats count(eval(EventCode=4625)) as failures count by user | sort -failures',
+  'index=auth action=failure | bin _time span=1h | stats count by _time signature',
   'alert_id=* | stats values(signature) as detections count by host'
 ];
 const CHEAT = [
-  ['search', 'index=auth action=failure host=FS-* bytes>1000', 'field=value, !=, <,>,<=,>=, wildcards (*), AND / OR / NOT, "quoted phrases", bare terms match the raw event.'],
-  ['stats', 'stats count dc(user) as users sum(bytes) avg(bytes) by index', 'Aggregate. Funcs: count, dc, sum, avg, min, max, values, list, first, last. Group with by.'],
-  ['where', 'where count > 10 AND like(host,"FS-%")', 'Filter on fields/aggregates. Funcs: isnull, isnotnull, like, match, len, round, if, coalesce.'],
+  ['search', 'index=auth action=failure host=FS-* bytes>1000', 'field=value, !=, <,>,<=,>=, wildcards (*), field IN (a,b), AND / OR / NOT, "quoted phrases", bare terms match the raw event.'],
+  ['stats', 'stats count dc(user) as users sum(bytes) avg(bytes) by index', 'Aggregate. Funcs: count, dc, sum, avg, median, stdev, min, max, range, values, list, first, last. count(field) skips empty values; count(eval(x>1)) counts matches.'],
+  ['bin', 'bin _time span=10m | stats count by _time user', 'Round time down into buckets (s, m, h, d) so you can count per interval.'],
+  ['streamstats', 'sort 0 _time | streamstats time_window=10m count as n by src', 'Running totals in row order. Options: window=N, time_window=10m, current=f. Sort oldest first.'],
+  ['eventstats', 'eventstats dc(src) as hosts by dest', 'Like stats, but keeps every event and adds the group total to it.'],
+  ['where', 'where count > 10 AND like(host,"FS-%")', 'Filter on fields/aggregates. Text comparison is case-sensitive. Funcs: isnull, isnotnull, like, match, cidrmatch, in, len, round, if, case, coalesce.'],
   ['eval', 'eval mb = round(bytes/1048576, 1)', 'Compute a new field. Arithmetic + - * /, concat with ., and the where-functions.'],
   ['table / fields', 'table time host user action  ·  fields - _raw', 'Choose columns to show (table) or add/remove them (fields + / -).'],
   ['sort', 'sort 10 -count, host', 'Sort; -field descending, +field ascending, leading number limits rows.'],
@@ -924,7 +1349,13 @@ const CHEAT = [
   ['head / tail / rename / dedup', 'dedup user | head 20 | rename host as asset', 'Trim rows, uniq by field(s), rename a field.']
 ];
 
-const STATE = { env: null, seed: 1, view: 'triage', selected: null, filters: { severity: 'all', status: 'open', query: '' }, feedback: null, search: { query: DEFAULT_SPL, result: null, ran: false }, cheat: false };
+const STATE = { env: null, seed: 1, view: 'triage', selected: null, filters: { severity: 'all', status: 'open', query: '' }, feedback: null, search: { query: DEFAULT_SPL, result: null, ran: false }, cheat: false, lab: { id: Lab.SCENARIOS[0].id, seed: 1, data: null, queries: {}, passed: {}, hints: {}, result: null, score: null, solution: false } };
+
+// Progress is a convenience only: storage can be unavailable, so never depend on it.
+const SAVE_KEY = 'blueshift-lab';
+function saveLab() { try { localStorage.setItem(SAVE_KEY, JSON.stringify({ queries: STATE.lab.queries, passed: STATE.lab.passed })); } catch (e) { /* not saved */ } }
+function loadLab() { try { const d = JSON.parse(localStorage.getItem(SAVE_KEY)) || {}; STATE.lab.queries = d.queries || {}; STATE.lab.passed = d.passed || {}; } catch (e) { /* start fresh */ } }
+const fmtTime = t => new Date(t * 1000).toISOString().slice(0, 19).replace('T', ' ');
 
 function newShift(seed) {
   STATE.seed = seed == null ? (Date.now() % 100000) : seed;
@@ -958,7 +1389,7 @@ function render() {
       </aside>
       <main class="bs-main">
         <header class="bs-top">
-          <div><div class="bs-eyebrow">Security operations · SIEM</div><h1>${STATE.view === 'search' ? 'Search' : 'Alert triage console'}</h1></div>
+          <div><div class="bs-eyebrow">Security operations · SIEM</div><h1>${{ search: 'Search', lab: 'Detection lab' }[STATE.view] || 'Alert triage console'}</h1></div>
           <div class="bs-top-actions">
             <div class="bs-score" title="Your triage accuracy this shift"><span>Accuracy</span><strong>${s.accuracy == null ? '—' : s.accuracy + '%'}</strong><small>${s.correct}/${s.closed} graded</small></div>
             <button class="bs-btn" id="bsNewShift">↻ New shift</button>
@@ -967,8 +1398,9 @@ function render() {
         <nav class="bs-subtabs">
           <button class="bs-subtab${STATE.view === 'triage' ? ' active' : ''}" data-view="triage">◈ Alert triage</button>
           <button class="bs-subtab${STATE.view === 'search' ? ' active' : ''}" data-view="search">⌕ Search · SPL</button>
+          <button class="bs-subtab${STATE.view === 'lab' ? ' active' : ''}" data-view="lab">⚑ Detection lab</button>
         </nav>
-        ${STATE.view === 'search' ? searchBody() : triageBody(s, shown, sel)}
+        ${STATE.view === 'lab' ? labBody() : STATE.view === 'search' ? searchBody() : triageBody(s, shown, sel)}
       </main>
     </div>`;
   wire();
@@ -1020,9 +1452,75 @@ function resultView(r) {
   if (!r.rows.length) return '<div class="bs-empty">No results. Broaden the search or check field names.</div>';
   const cols = r.columns.filter(c => r.rows.some(row => row[c] !== undefined));
   const head = cols.map(c => `<th>${esc(c)}</th>`).join('');
-  const body = r.rows.slice(0, 200).map(row => `<tr>${cols.map(c => `<td${/^(count|percent|bytes|total|mean)$/.test(c) || typeof row[c] === 'number' ? ' class="num"' : ''}>${esc(row[c] == null ? '' : row[c])}</td>`).join('')}</tr>`).join('');
+  const body = r.rows.slice(0, 200).map(row => `<tr>${cols.map(c => `<td${/^(count|percent|bytes|total|mean)$/.test(c) || typeof row[c] === 'number' ? ' class="num"' : ''}>${esc(row[c] == null ? '' : c === '_time' && typeof row[c] === 'number' ? fmtTime(row[c]) : row[c])}</td>`).join('')}</tr>`).join('');
   return `<div class="bs-result-head"><span class="bs-badge ${r.type === 'events' ? 'ev' : 'tbl'}">${r.type === 'events' ? 'events' : 'statistics'}</span><span>${r.rows.length} result${r.rows.length === 1 ? '' : 's'}${r.rows.length > 200 ? ' (showing 200)' : ''}</span></div>
     <div class="bs-table-wrap"><table class="bs-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+// ---- detection lab ----
+const labQuery = () => { const L = STATE.lab; return L.queries[L.id] == null ? Lab.getScenario(L.id).starter : L.queries[L.id]; };
+function labData() { const L = STATE.lab; if (!L.data || L.data.id !== L.id || L.data.seed !== L.seed) L.data = Lab.generateLab(L.id, L.seed); return L.data; }
+function labBody() {
+  const L = STATE.lab, sc = Lab.getScenario(L.id), d = labData(), shown = L.hints[L.id] || 0;
+  return `
+    <div class="bs-lab">
+      <p class="bs-lab-intro">The logs here carry no labels. Write a rule that finds the attack and leaves normal activity alone. Scoring also uses ${Lab.UNSEEN} datasets you have not seen.</p>
+      <div class="bs-lab-list">${Lab.SCENARIOS.map((x, i) => `<button class="bs-lab-pick${x.id === L.id ? ' active' : ''}" data-lab="${x.id}"><b>${i + 1}. ${esc(x.title)}</b><small>${L.passed[x.id] ? '✓ Passed' : 'Level ' + x.level}</small></button>`).join('')}</div>
+      <section class="bs-lab-brief">
+        <h2>${esc(sc.title)}</h2><div class="bs-detail-meta"><span class="bs-chip ghost">ATT&CK · ${esc(sc.technique)}</span></div>
+        <p>${esc(sc.brief)}</p>
+        <p>Your results must include the <code>${esc(sc.entity)}</code> column. That is what gets scored.</p>
+        <details><summary>Fields in this data</summary><dl>${sc.fields.map(([f, x]) => `<dt>${esc(f)}</dt><dd>${esc(x)}</dd>`).join('')}</dl></details>
+      </section>
+      <textarea id="bsLabSpl" aria-label="Detection rule in SPL" rows="7" spellcheck="false" autocapitalize="off" autocorrect="off">${esc(labQuery())}</textarea>
+      <div class="bs-lab-actions">
+        <button class="bs-btn" id="bsLabRun">▸ Run search</button>
+        <button class="bs-btn lab-score" id="bsLabScore">⚑ Score my rule</button>
+        <button class="bs-btn" id="bsLabHint"${shown >= sc.hints.length ? ' disabled' : ''}>Hint (${shown}/${sc.hints.length})</button>
+        <button class="bs-btn" id="bsLabNew">↻ New data</button>
+        <button class="bs-link" id="bsLabSolution">${L.solution ? 'Hide' : 'Show'} example rule</button>
+      </div>
+      ${shown ? `<ol class="bs-lab-hints">${sc.hints.slice(0, shown).map(h => `<li>${esc(h)}</li>`).join('')}</ol>` : ''}
+      ${L.solution ? `<div class="bs-lab-solution"><b>One rule that works</b><pre class="bs-log">${esc(sc.reference)}</pre><p><b>In real Splunk:</b> ${esc(sc.splunk)}</p></div>` : ''}
+      ${scoreView(L.score)}
+      <div class="bs-results">${L.result ? resultView(L.result) : `<div class="bs-empty">${d.events.length} events ready. Run your search to see what it returns.</div>`}</div>
+    </div>`;
+}
+function scoreView(r) {
+  if (!r) return '';
+  if (!r.ok) return `<div class="bs-spl-error">✗ ${esc(r.error)}</div>`;
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const list = (label, cls, xs) => xs.length ? `<h3 class="${cls}">${label}</h3><ul>${xs.slice(0, 8).map(x => `<li><code>${esc(x.value)}</code> ${esc(x.why)}</li>`).join('')}${xs.length > 8 ? `<li>and ${xs.length - 8} more</li>` : ''}</ul>` : '';
+  const head = r.passed ? 'Passed. Your rule caught every attack with no false alarms.'
+    : !r.caught ? 'Your rule has not caught an attack yet.'
+    : !r.missed ? 'Every attack caught, but the rule needs tuning.'
+    : 'Some attacks got past your rule.';
+  const here = r.shown.caught.length + r.shown.missed.length;
+  return `<div class="bs-lab-score ${r.passed ? 'good' : 'bad'}">
+    <strong>${head}</strong>
+    <p>Across ${r.datasets} datasets: ${r.caught} of ${plural(r.caught + r.missed, 'attack')} caught, ${plural(r.falseAlarms, 'false alarm')}.${r.precision == null ? '' : ` Precision ${r.precision}%, recall ${r.recall}%.`}</p>
+    ${!r.passed && !r.shown.missed.length && !r.shown.falseAlarms.length ? '<p>It is perfect on the data you can see but not on unseen data. Look for a value or threshold that fits only this dataset, or press New data.</p>' : ''}
+    <p class="bs-lab-sub">On the data you can see (${plural(here, 'attack')}):</p>
+    ${list('Caught', 'ok', r.shown.caught)}${list('Missed', 'miss', r.shown.missed)}${list('False alarms', 'fa', r.shown.falseAlarms)}
+  </div>`;
+}
+function wireLab() {
+  const L = STATE.lab, ta = $('#bsLabSpl');
+  const keep = () => { L.queries[L.id] = ta.value; saveLab(); };
+  const run = () => { keep(); L.score = null; L.result = Spl.runSpl(labData().events, ta.value); render(); };
+  ta.addEventListener('input', keep);
+  ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); } });
+  $('#bsLabRun').addEventListener('click', run);
+  $('#bsLabScore').addEventListener('click', () => {
+    keep(); L.score = Lab.scoreRule(L.id, ta.value, L.seed);
+    L.result = L.score.ok ? Spl.runSpl(labData().events, ta.value) : null;
+    if (L.score.passed) { L.passed[L.id] = true; saveLab(); }
+    render();
+  });
+  $('#bsLabHint').addEventListener('click', () => { L.hints[L.id] = (L.hints[L.id] || 0) + 1; render(); });
+  $('#bsLabNew').addEventListener('click', () => { L.seed++; L.score = L.result = null; render(); });
+  $('#bsLabSolution').addEventListener('click', () => { L.solution = !L.solution; render(); });
+  document.querySelectorAll('[data-lab]').forEach(b => b.addEventListener('click', () => { L.id = b.dataset.lab; L.score = L.result = null; L.solution = false; render(); }));
 }
 
 function queueRow(a, sel) {
@@ -1065,6 +1563,7 @@ function wire() {
   $('#bsNewShift').addEventListener('click', () => newShift());
   document.querySelectorAll('.bs-subtab').forEach(b => b.addEventListener('click', () => { STATE.view = b.dataset.view; render(); }));
   if (STATE.view === 'search') { wireSearch(); return; }
+  if (STATE.view === 'lab') { wireLab(); return; }
   $('#bsSev').addEventListener('change', e => { STATE.filters.severity = e.target.value; render(); });
   $('#bsStatus').addEventListener('change', e => { STATE.filters.status = e.target.value; render(); });
   const search = $('#bsSearch');
@@ -1091,7 +1590,7 @@ function wireSearch() {
   document.querySelectorAll('[data-ex]').forEach(b => b.addEventListener('click', () => { STATE.search.query = b.dataset.ex; runSearch(); }));
 }
 
-function boot() { newShift(1); }
+function boot() { loadLab(); newShift(1); }
 if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', boot);
 module.exports = { boot, STATE, newShift };
 

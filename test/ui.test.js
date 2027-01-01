@@ -62,6 +62,19 @@ const URL = 'file://' + path.join(__dirname, '..', 'dist', 'index.html');
   await page.locator('.bs-ex').first().click(); await page.waitForTimeout(100);
   if (!(await page.locator('.bs-table').count())) throw new Error('example query did not run');
 
+  // --- Detection lab: run, score a naive rule, take a hint, then pass with the example rule ---
+  await page.click('.bs-subtab[data-view="lab"]');
+  await page.click('#bsLabRun');
+  if (!(await page.locator('.bs-table').count())) throw new Error('lab search returned no table');
+  await page.click('#bsLabScore');
+  if (!(await page.locator('.bs-lab-score.bad').count())) throw new Error('starter rule should not pass');
+  await page.click('#bsLabHint');
+  if ((await page.locator('.bs-lab-hints li').count()) !== 1) throw new Error('hint did not show');
+  const example = await page.evaluate(() => window.__mods['./lab'].exports.getScenario('brute-force').reference);
+  await page.fill('#bsLabSpl', example); await page.click('#bsLabScore');
+  if (!(await page.locator('.bs-lab-score.good').count())) throw new Error('example rule should pass');
+  if (!/Passed/.test(await page.locator('.bs-lab-pick.active small').textContent())) throw new Error('scenario not marked as passed');
+
   // Back to triage, then new shift resets the score.
   await page.click('.bs-subtab[data-view="triage"]'); await page.waitForTimeout(60);
   await page.click('#bsNewShift'); await page.waitForTimeout(80);
