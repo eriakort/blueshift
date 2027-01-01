@@ -6,7 +6,7 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # Playwright 1.48 does not support 26.04 (ubuntu-latest)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,7 +20,7 @@ jobs:
         run: git diff --exit-code dist/index.html
 
       - name: Model unit tests
-        run: node test/model.test.js && node test/spl.test.js
+        run: npm test
 
       - name: Install Playwright browsers
         run: |

@@ -90,5 +90,33 @@ test('filterAlerts respects severity, status and free-text search', () => {
   assert(filterAlerts(env, { status: 'open' }).every(a => a.status !== 'closed'), 'open filter excludes closed');
 });
 
+test('every alert type shows different evidence for each verdict', () => {
+  const { ARCHETYPES } = require(path.join('..', 'src', 'catalog'));
+  const c = { asset: { hostname: 'H', ip: '10.0.0.1' }, user: 'u', srcIp: '203.0.113.1', extIp: '203.0.113.2', failCount: 20 };
+  for (const a of ARCHETYPES) {
+    const seen = new Set(VERDICTS.map(truth => JSON.stringify(a.ev({ ...c, truth }))));
+    assert(seen.size === VERDICTS.length, a.key + ' cannot be graded fairly: two verdicts look identical');
+  }
+});
+
+test('events run forward in time and a success is logged as a success', () => {
+  let logons = 0;
+  for (let seed = 1; seed <= 100; seed++) {
+    const env = generateEnvironment(seed);
+    for (const a of env.alerts) {
+      const t = a.events.map(raw => Math.max(...env.events.filter(e => e.alert_id === a.id && e._raw === raw).map(e => e._time)));
+      for (let i = 1; i < t.length; i++) assert(t[i] >= t[i - 1], a.archetype + ' events out of order');
+    }
+    for (const e of env.events.filter(x => /Accepted password/.test(x._raw))) { logons++; assert(e.action === 'success', 'accepted logon marked ' + e.action); }
+  }
+  assert(logons > 0, 'expected successful logons');
+});
+
+test('background noise includes failed logons, and empty fields are absent', () => {
+  const { events } = generateEnvironment(1);
+  assert(events.some(e => !e.alert_id && e.EventCode === 4625), 'expected unrelated 4625 events');
+  assert(events.every(e => Object.values(e).every(v => v != null)), 'no null fields');
+});
+
 console.log(`\n${passed} passed, ${failed} failed, ${passed + failed} total.`);
 if (failed) process.exit(1);

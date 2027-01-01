@@ -47,7 +47,7 @@ function makeContext(rng, asset) {
     geoA: rng.pick(['London, UK', 'Berlin, DE', 'Austin, US', 'Toronto, CA']),
     geoB: rng.pick(['Lagos, NG', 'Manila, PH', 'São Paulo, BR', 'Kyiv, UA']),
     pushCount: rng.int(8, 60),
-    malware: rng.pick(['Trojan.GenericKD', 'Win32/Emotet', 'EICAR-Test', 'Ransom.Conti', 'PUA.CoinMiner']),
+    malware: rng.pick(['Trojan.GenericKD', 'Win32/Emotet', 'Ransom.Conti', 'PUA.CoinMiner']),
     file: rng.pick(['invoice_2024.doc.exe', 'setup.scr', 'payroll.xlsm', 'update.bin']),
     newAcct: rng.pick(['svc_backup', 'admin2', 'helpdesk_tmp', 'ops_adm'])
   };
@@ -63,12 +63,13 @@ function buildAlerts(rng, assets, n) {
     const ctx = makeContext(rng, asset); ctx.truth = truth;
     let severity = arch.severity;
     if (asset.criticality === 'critical' && severity !== 'critical' && rng.chance(0.6)) severity = BUMP[severity];
+    const lines = arch.ev(ctx).map(l => typeof l === 'string' ? { raw: l } : l);
     alerts.push({
       id: 'AL-' + String(4100 + i),
       archetype: arch.key, title: arch.title(ctx), severity,
       category: arch.category, tactic: arch.tactic, techniqueId: arch.techniqueId, technique: arch.technique,
       rule: arch.rule, asset: { id: asset.id, hostname: asset.hostname, ip: asset.ip, role: asset.role, criticality: asset.criticality, owner: asset.owner },
-      user: ctx.user, minutesAgo, events: arch.ev(ctx), recommendation: arch.reco(ctx),
+      user: ctx.user, minutesAgo, events: lines.map(l => l.raw), records: lines, extIp: ctx.extIp, recommendation: arch.reco(ctx),
       truth,                                   // hidden ground truth (not shown until triaged)
       status: 'new', analystVerdict: null
     });
@@ -82,19 +83,23 @@ const EV_MAP = {
   'ssh-brute-force': { index: 'auth', sourcetype: 'linux_secure', dest_port: 22, signature: 'ssh_auth_failure', action: 'failure' },
   'rdp-brute-force': { index: 'auth', sourcetype: 'wineventlog:security', dest_port: 3389, signature: 'win_logon_failure', action: 'failure' },
   'port-scan': { index: 'network', sourcetype: 'pan:traffic', dest_port: 0, signature: 'port_scan', action: 'blocked' },
-  'c2-beacon': { index: 'network', sourcetype: 'proxy', dest_port: 443, signature: 'c2_beacon', action: 'allowed' },
-  'phishing-click': { index: 'proxy', sourcetype: 'proxy', dest_port: 443, signature: 'phishing_url_click', action: 'allowed' },
+  'c2-beacon': { index: 'network', sourcetype: 'proxy', dest_port: 443, signature: 'c2_beacon', action: 'allowed', outbound: true },
+  'phishing-click': { index: 'proxy', sourcetype: 'proxy', dest_port: 443, signature: 'phishing_url_click', action: 'allowed', outbound: true },
   'suspicious-powershell': { index: 'endpoint', sourcetype: 'edr:process', dest_port: 0, signature: 'encoded_powershell', action: 'allowed' },
   'priv-esc': { index: 'auth', sourcetype: 'wineventlog:security', dest_port: 0, signature: 'privilege_assigned', action: 'success' },
-  'data-exfil': { index: 'dlp', sourcetype: 'dlp:transfer', dest_port: 443, signature: 'large_outbound_transfer', action: 'allowed' },
+  'data-exfil': { index: 'dlp', sourcetype: 'dlp:transfer', dest_port: 443, signature: 'large_outbound_transfer', action: 'allowed', outbound: true },
   'impossible-travel': { index: 'identity', sourcetype: 'idp:signin', dest_port: 443, signature: 'impossible_travel', action: 'success' },
   'mfa-fatigue': { index: 'identity', sourcetype: 'idp:mfa', dest_port: 443, signature: 'mfa_push_flood', action: 'denied' },
   'av-detection': { index: 'endpoint', sourcetype: 'av:detection', dest_port: 0, signature: 'malware_detected', action: 'blocked' },
   'new-admin-account': { index: 'auth', sourcetype: 'wineventlog:security', dest_port: 0, signature: 'account_created', action: 'success' }
 };
 const NOISE = [
+  // Everyday typos and stale passwords: same signatures as the attacks, so a search
+  // for failures alone is not a detection.
+  { index: 'auth', sourcetype: 'linux_secure', signature: 'ssh_auth_failure', action: 'failure', port: 22 },
+  { index: 'auth', sourcetype: 'wineventlog:security', signature: 'win_logon_failure', action: 'failure', port: 3389, EventCode: 4625 },
   { index: 'auth', sourcetype: 'linux_secure', signature: 'ssh_auth_success', action: 'success', port: 22 },
-  { index: 'auth', sourcetype: 'wineventlog:security', signature: 'win_logon_success', action: 'success', port: 0 },
+  { index: 'auth', sourcetype: 'wineventlog:security', signature: 'win_logon_success', action: 'success', port: 0, EventCode: 4624 },
   { index: 'network', sourcetype: 'pan:traffic', signature: 'traffic_allow', action: 'allowed', port: 443 },
   { index: 'network', sourcetype: 'pan:traffic', signature: 'traffic_allow', action: 'allowed', port: 80 },
   { index: 'network', sourcetype: 'dns', signature: 'dns_query', action: 'allowed', port: 53 },
@@ -102,36 +107,47 @@ const NOISE = [
   { index: 'identity', sourcetype: 'idp:signin', signature: 'signin_success', action: 'success', port: 443 },
   { index: 'endpoint', sourcetype: 'edr:process', signature: 'process_start', action: 'allowed', port: 0 }
 ];
-const clock = minsAgo => { const t = (1440 + (615 - minsAgo)) % 1440; return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0'); };
+const clock = t => new Date(t * 1000).toISOString().slice(11, 19);
 
+// Events carry `_time` as epoch seconds (later = larger), as Splunk does, so
+// `bin _time span=10m` and before/after comparisons work. Fields with no value are
+// left off the event entirely.
 function buildEvents(rng, assets, alerts) {
   const events = [];
-  const push = e => events.push({ ...e, _time: e._time, time: clock(e._time) });
+  const push = e => {
+    const ev = { ...e, time: clock(e._time), src: e.src_ip, dest: e.dest_ip };
+    for (const k of Object.keys(ev)) if (ev[k] == null) delete ev[k];
+    events.push(ev);
+  };
   // Alert-linked events: the raw lines, structured and field-extracted.
   for (const a of alerts) {
-    const m = EV_MAP[a.archetype] || { index: 'misc', sourcetype: 'misc', dest_port: 0, signature: a.archetype, action: 'allowed' };
-    a.events.forEach((raw, i) => push({
-      _time: a.minutesAgo + i, _raw: raw, index: m.index, sourcetype: m.sourcetype,
-      host: a.asset.hostname, source: m.sourcetype, user: a.user,
-      src_ip: (raw.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/) || [])[1] || a.asset.ip,
-      dest_ip: a.asset.ip, dest_port: m.dest_port, action: m.action,
-      signature: m.signature, bytes: a.archetype === 'data-exfil' ? rng.int(200000, 5000000) : rng.int(120, 90000),
-      severity: a.severity, alert_id: a.id, technique: a.techniqueId
-    }));
+    const { outbound, ...m } = EV_MAP[a.archetype] || { index: 'misc', sourcetype: 'misc', dest_port: 0, signature: a.archetype, action: 'allowed' };
+    a.records.forEach(({ raw, ...fields }, i) => {
+      const ips = raw.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) || [];
+      const code = raw.match(/^Security (\d{4}):/);
+      const ev = {
+        _time: C.NOW - a.minutesAgo * 60 + i * 5, _raw: raw, ...m,
+        host: a.asset.hostname, user: a.user,
+        src_ip: outbound ? a.asset.ip : ips[0] || a.asset.ip,
+        dest_ip: outbound ? a.extIp : a.asset.ip,
+        EventCode: code ? Number(code[1]) : null, bytes: rng.int(120, 90000),
+        severity: a.severity, alert_id: a.id, technique: a.techniqueId, ...fields
+      };
+      push({ ...ev, source: ev.sourcetype });
+    });
   }
   // Background noise so stats / top / searches return realistic distributions.
   const noiseN = 180 + rng.int(0, 90);
   for (let i = 0; i < noiseN; i++) {
     const n = rng.pick(NOISE), asset = rng.pick(assets), user = `${rng.pick(C.FIRST)}.${rng.pick(C.LAST)}`;
-    const mins = rng.int(1, 720);
     push({
-      _time: mins, index: n.index, sourcetype: n.sourcetype, host: asset.hostname, source: n.sourcetype, user,
-      src_ip: `10.${rng.int(0, 7)}.${rng.int(1, 8)}.${rng.int(10, 240)}`, dest_ip: asset.ip, dest_port: n.port,
-      action: n.action, signature: n.signature, bytes: rng.int(80, 120000), severity: 'info', alert_id: null, technique: null,
-      _raw: `${n.sourcetype}: ${n.signature} user=${user} host=${asset.hostname} action=${n.action}`
+      _time: C.NOW - rng.int(60, 43200), index: n.index, sourcetype: n.sourcetype, host: asset.hostname, source: n.sourcetype, user,
+      src_ip: `10.${rng.int(0, 7)}.${rng.int(1, 8)}.${rng.int(10, 240)}`, dest_ip: asset.ip, dest_port: n.port, EventCode: n.EventCode,
+      action: n.action, signature: n.signature, bytes: rng.int(80, 120000), severity: 'info',
+      _raw: `${n.sourcetype}: ${n.signature}${n.EventCode ? ' EventCode=' + n.EventCode : ''} user=${user} host=${asset.hostname} action=${n.action}`
     });
   }
-  return events.sort((a, b) => a._time - b._time);
+  return events.sort((a, b) => b._time - a._time);          // newest first, as Splunk returns them
 }
 
 function generateEnvironment(seed = 1, opts = {}) {
